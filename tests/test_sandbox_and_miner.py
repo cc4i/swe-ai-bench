@@ -1,18 +1,23 @@
+import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from swe_ai_bench.miner import GitTaskMiner, TaskLoader, init_task_scaffold
-from swe_ai_bench.sandbox import WorktreeSandbox
+from swe_ai_bench.report import load_task_catalog
+from swe_ai_bench.sandbox import WorktreeSandbox, _clean_git_env
 
 
 def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
     """Create a real Git repo with C1 (buggy code) and C2 (fix + test)."""
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
-    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=repo_dir, check=True)
+    git_env = _clean_git_env()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, env=git_env, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=repo_dir, env=git_env, check=True)
 
     (repo_dir / "src").mkdir(parents=True, exist_ok=True)
     (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
@@ -31,10 +36,10 @@ def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
         "        self.assertEqual(apply_discount(100.0, 0.0), 100.0)\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Initial commit with pricing module"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "Initial commit with pricing module"], cwd=repo_dir, env=git_env, check=True, capture_output=True)
     c1_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=git_env, check=True, capture_output=True, text=True
     ).stdout.strip()
 
     # C2: Fix percentage formula + add FAIL_TO_PASS test
@@ -53,7 +58,7 @@ def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
         "        self.assertEqual(apply_discount(200.0, 20.0), 160.0)\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=git_env, check=True)
     subprocess.run(
         [
             "git",
@@ -62,11 +67,12 @@ def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
             "Fix percentage discount calculation in apply_discount\n\nDetailed body: switch from flat subtraction to percentage multiplication.",
         ],
         cwd=repo_dir,
+        env=git_env,
         check=True,
         capture_output=True,
     )
     c2_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=git_env, check=True, capture_output=True, text=True
     ).stdout.strip()
     return c1_sha, c2_sha
 
@@ -147,16 +153,18 @@ class TestSandboxAndMiner(unittest.TestCase):
 
     def test_worktree_sandbox_resets_tracked_uv_lock_only(self):
         # Track uv.lock at HEAD and ensure capture_diff_stats reverts mutations to it
+        git_env = _clean_git_env()
         (self.repo_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "uv.lock"], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "add", "uv.lock"], cwd=self.repo_dir, env=git_env, check=True)
         subprocess.run(
             ["git", "commit", "-m", "Track uv.lock"],
             cwd=self.repo_dir,
+            env=git_env,
             check=True,
             capture_output=True,
         )
         head_sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=self.repo_dir, check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=self.repo_dir, env=git_env, check=True, capture_output=True, text=True
         ).stdout.strip()
 
         with WorktreeSandbox(self.repo_dir, head_sha) as sandbox:
@@ -181,6 +189,127 @@ class TestSandboxAndMiner(unittest.TestCase):
             (sandbox.worktree_path / "uv.lock").write_text("ephemeral\n", encoding="utf-8")
             stats = sandbox.capture_diff_stats()
             self.assertEqual(stats["edited_files"], ["src/pricing.py"])
+
+    def test_worktree_sandbox_preserves_venv_symlink_for_verification_and_safe_exit(self):
+        # 1. Target repo with .venv: excluded from diff stats, restored immediately after capture_diff_stats,
+        #    and intact after sandbox exit.
+        repo_venv_bin = self.repo_dir / ".venv" / "bin"
+        repo_venv_bin.mkdir(parents=True)
+        marker = repo_venv_bin / "fake_pytest"
+        marker.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        marker.chmod(0o755)
+
+        with WorktreeSandbox(self.repo_dir, self.c1_sha) as sandbox:
+            wt_venv = sandbox.worktree_path / ".venv"
+            self.assertTrue(wt_venv.is_symlink())
+            (sandbox.worktree_path / "src" / "pricing.py").write_text(
+                "def apply_discount(price: float, pct: float) -> float:\n"
+                "    return round(price * (1.0 - pct / 100.0), 2)\n",
+                encoding="utf-8",
+            )
+            stats = sandbox.capture_diff_stats()
+            self.assertEqual(stats["edited_files"], ["src/pricing.py"])
+            self.assertNotIn(".venv", stats["raw_diff"])
+            self.assertTrue(wt_venv.is_symlink())
+            self.assertTrue((wt_venv / "bin" / "fake_pytest").exists())
+
+        self.assertTrue(marker.exists())
+
+        # 2. Repo without .venv: agent-created real non-symlink .venv directory is not deleted
+        shutil.rmtree(self.repo_dir / ".venv")
+        with WorktreeSandbox(self.repo_dir, self.c1_sha) as sandbox:
+            real_venv = sandbox.worktree_path / ".venv"
+            self.assertFalse(real_venv.exists())
+            real_venv.mkdir()
+            keep_file = real_venv / "keep.txt"
+            keep_file.write_text("agent venv", encoding="utf-8")
+            sandbox.capture_diff_stats()
+            self.assertTrue(real_venv.is_dir() and not real_venv.is_symlink())
+            self.assertTrue(keep_file.exists())
+
+        # 3. Unentered sandbox (__exit__ when _parent_tmp is None) must not touch CWD or run git worktree remove
+        unentered = WorktreeSandbox(self.repo_dir, self.c1_sha)
+        with patch("swe_ai_bench.sandbox.subprocess.run") as mock_run:
+            unentered.__exit__(None, None, None)
+        mock_run.assert_not_called()
+
+    def test_git_task_miner_writes_meta_json_with_truncation_and_first_paragraph(self):
+        # Commit with >120-char subject, multi-line first paragraph, second paragraph, >5 src files, >3 test files
+        for i in range(6):
+            (self.repo_dir / "src" / f"mod_{i}.py").write_text(f"VAL = {i}\n", encoding="utf-8")
+        for i in range(4):
+            (self.repo_dir / "tests" / f"test_mod_{i}.py").write_text(f"def test_{i}(): pass\n", encoding="utf-8")
+        long_subject = "Fix " + ("x" * 130)
+        long_body = (
+            f"{long_subject}\n\n"
+            "First paragraph line one\n"
+            "and line two continuing the summary.\n\n"
+            "Second paragraph must not be included."
+        )
+        git_env = _clean_git_env()
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-m", long_body], cwd=self.repo_dir, env=git_env, check=True, capture_output=True)
+
+        # Commit with >240-char first paragraph
+        (self.repo_dir / "src" / "mod_0.py").write_text("VAL = 99\n", encoding="utf-8")
+        (self.repo_dir / "tests" / "test_mod_0.py").write_text("def test_0(): assert True\n", encoding="utf-8")
+        long_para = "S" * 260
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", f"Short subject\n\n{long_para}"],
+            cwd=self.repo_dir,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+
+        tasks_out = self.tmp_dir / "mined_meta"
+        mined = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_out, max_tasks=3)
+        self.assertEqual(len(mined), 3)
+
+        # Newest commit (TASK-001): >240-char summary truncated to 240 via [:237] + "..."
+        m1 = json.loads((tasks_out / mined[0].task_id / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(m1.keys()), {"short_id", "title", "difficulty", "summary", "criteria", "files"})
+        self.assertEqual(m1["short_id"], "TASK-001")
+        self.assertEqual(m1["title"], "Short subject")
+        self.assertEqual(m1["difficulty"], "Standard")
+        self.assertEqual(len(m1["summary"]), 240)
+        self.assertTrue(m1["summary"].endswith("..."))
+        self.assertEqual(m1["summary"], "S" * 237 + "...")
+
+        # Second commit (TASK-002): >120-char subject truncated to 120 via [:117] + "...",
+        # first paragraph joined with spaces, (+more) on files & criteria
+        m2 = json.loads((tasks_out / mined[1].task_id / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(m2["short_id"], "TASK-002")
+        self.assertEqual(len(m2["title"]), 120)
+        self.assertTrue(m2["title"].endswith("..."))
+        self.assertEqual(m2["summary"], "First paragraph line one and line two continuing the summary.")
+        self.assertIn("(+more)", m2["files"])
+        self.assertIn("(+more)", m2["criteria"])
+
+        # Catalog loader loads all mined meta.json cleanly
+        catalog = load_task_catalog(tasks_out)
+        self.assertEqual(catalog[mined[0].task_id]["title"], "Short subject")
+        self.assertEqual(catalog[mined[1].task_id]["summary"], m2["summary"])
+
+        # Empty-subject and single-line fallback checks on _build_mined_meta
+        from swe_ai_bench.miner import _build_mined_meta
+
+        empty_meta = _build_mined_meta(9, "TASK-009-abc", "   ", "", ["a.py"], ["tests/test_a.py"])
+        self.assertEqual(empty_meta["title"], "TASK-009-abc")
+        self.assertEqual(empty_meta["summary"], "TASK-009-abc")
+        single_meta = _build_mined_meta(10, "TASK-010-def", "One-line fix", "One-line fix", ["a.py"], ["tests/test_a.py"])
+        self.assertEqual(single_meta["summary"], "One-line fix")
+
+    def test_sandbox_and_miner_ignore_inherited_git_hook_env(self):
+        with patch.dict(os.environ, {"GIT_DIR": ".git", "GIT_INDEX_FILE": ".git/index"}, clear=False):
+            mined = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=self.tmp_dir / "hook_tasks", max_tasks=1)
+            self.assertEqual(len(mined), 1)
+            with WorktreeSandbox(self.repo_dir, mined[0].base_commit) as sandbox:
+                self.assertTrue(sandbox.worktree_path.exists())
+                stats = sandbox.capture_diff_stats()
+                self.assertEqual(stats["edited_files"], [])
+                self.assertTrue(sandbox.apply_patch(mined[0].test_patch_path))
 
 
 if __name__ == "__main__":

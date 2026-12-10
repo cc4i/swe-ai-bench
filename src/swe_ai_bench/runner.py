@@ -61,6 +61,14 @@ class BenchmarkOrchestrator:
         wt_paths.append(str(worktree_path))
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = ":".join(wt_paths + ([existing_pp] if existing_pp else []))
+        venv_dir = worktree_path / ".venv"
+        venv_bin = venv_dir / "bin"
+        if venv_bin.is_dir():
+            env["VIRTUAL_ENV"] = str(venv_dir)
+            existing_path = env.get("PATH", "")
+            env["PATH"] = (
+                f"{venv_bin}{os.pathsep}{existing_path}" if existing_path else str(venv_bin)
+            )
         try:
             proc = subprocess.run(
                 cmd,
@@ -237,6 +245,8 @@ class BenchmarkOrchestrator:
                 relevant_files=task.relevant_files,
                 model=entry.model,
                 prompt_text=task.prompt,
+                transcript_path=exec_res.get("transcript_path"),
+                worktree_path=sandbox.worktree_path,
             )
             churn_score = calculate_diff_churn_score(
                 lines_added=lines_added,

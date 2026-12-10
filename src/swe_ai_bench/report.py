@@ -86,6 +86,7 @@ def _aggregate_groups(records: list[BenchmarkRunRecord]) -> list[dict[str, Any]]
         avg_churn = round(sum(r.hygiene.diff_churn_score for r in runs) / float(total), 2)
         total_regressions = sum(r.correctness.regression_delta for r in runs)
         total_lint_warnings = sum(r.hygiene.new_linter_warnings for r in runs)
+        timed_out_runs = sum(1 for r in runs if r.economics.timed_out)
         avg_prompt_tokens = int(round(sum(r.economics.prompt_tokens for r in runs) / float(total))) if total else 0
         avg_completion_tokens = (
             int(round(sum(r.economics.completion_tokens for r in runs) / float(total))) if total else 0
@@ -99,6 +100,7 @@ def _aggregate_groups(records: list[BenchmarkRunRecord]) -> list[dict[str, Any]]
                 "resolved": resolved,
                 "pass_rate_pct": pass_rate,
                 "avg_latency_sec": avg_latency,
+                "timed_out_runs": timed_out_runs,
                 "avg_turns": avg_turns,
                 "avg_precision": avg_precision,
                 "avg_cost_usd": avg_cost,
@@ -171,6 +173,16 @@ def _ascii_bar(score_0_to_100: float, width: int = 12) -> str:
     return "█" * filled + "░" * max(0, width - filled)
 
 
+def _escape_md_cell(text: str) -> str:
+    return text.replace("|", r"\|")
+
+
+def _format_latency_with_timeouts(avg_latency_sec: float, timed_out_runs: int) -> str:
+    if timed_out_runs > 0:
+        return f"{avg_latency_sec}s ({timed_out_runs} ⏱️)"
+    return f"{avg_latency_sec}s"
+
+
 def _build_markdown_report(
     records: list[BenchmarkRunRecord],
     summaries: list[dict[str, Any]],
@@ -206,11 +218,12 @@ def _build_markdown_report(
         )
         for idx, s in enumerate(sorted(summaries, key=lambda x: -x.get("composite_score", 0.0))):
             medal = "🥇" if idx == 0 else ("🥈" if idx == 1 else "🥉")
+            lat_display = _format_latency_with_timeouts(s["avg_latency_sec"], s.get("timed_out_runs", 0))
             lines.append(
                 f"| {medal} **`{s['model']}`** (`{s['tool']}`) | "
                 f"**`{s['composite_score']}/100`** `{_ascii_bar(s['composite_score'], 10)}` | "
                 f"`{s['pass_rate_pct']}%` ({s['resolved']}/{s['runs']}) | "
-                f"`{s['speed_score']:.0f}%` ({s['avg_latency_sec']}s) | "
+                f"`{s['speed_score']:.0f}%` ({lat_display}) | "
                 f"`{s['prec_score']:.0f}%` ({s['avg_precision']:.2f}) | "
                 f"`{s['tok_score']:.0f}%` ({s['avg_total_tokens']:,} tok) | "
                 f"`{s['churn_score']:.0f}%` ({s['avg_churn']:.2f}x) |"
@@ -227,15 +240,20 @@ def _build_markdown_report(
         )
         for idx, s in enumerate(sorted(summaries, key=lambda x: -x.get("quality_score", 0.0))):
             medal = "🥇" if idx == 0 else ("🥈" if idx == 1 else "🥉")
-            verdict = (
-                "100% resolved + tightest, most surgical Git diffs"
-                if idx == 0 and s["pass_rate_pct"] == 100.0
-                else (
-                    "100% resolved + zero regressions (slightly larger test diffs)"
-                    if s["pass_rate_pct"] == 100.0
-                    else f"{s['resolved']}/{s['runs']} resolved + surgical patches on passing tasks"
-                )
+            reg_n = s["total_regressions"]
+            reg_phrase = (
+                "zero regressions"
+                if reg_n == 0
+                else f"{reg_n} regression{'' if reg_n == 1 else 's'}"
             )
+            if idx == 0 and s["pass_rate_pct"] == 100.0 and reg_n == 0:
+                verdict = "100% resolved + tightest, most surgical Git diffs"
+            elif idx == 0 and s["pass_rate_pct"] == 100.0:
+                verdict = f"100% resolved + {reg_phrase} (tightest Git diffs)"
+            elif s["pass_rate_pct"] == 100.0:
+                verdict = f"100% resolved + {reg_phrase} (slightly larger test diffs)"
+            else:
+                verdict = f"{s['resolved']}/{s['runs']} resolved + surgical patches on passing tasks"
             lines.append(
                 f"| {medal} **`{s['model']}`** (`{s['tool']}`) | "
                 f"**`{s['quality_score']}/100`** `{_ascii_bar(s['quality_score'], 10)}` | "
@@ -258,9 +276,10 @@ def _build_markdown_report(
     )
     for s in summaries:
         cprt_str = f"${s['cprt_usd']:.4f}" if s["cprt_usd"] is not None else "N/A"
+        lat_display = _format_latency_with_timeouts(s["avg_latency_sec"], s.get("timed_out_runs", 0))
         lines.append(
             f"| `{s['tool']}` | `{s['model']}` | **`{s['composite_score']}`** | **`{s['quality_score']}`** | **{s['pass_rate_pct']}%** | {s['resolved']}/{s['runs']} | "
-            f"{s['avg_latency_sec']}s | {s['avg_prompt_tokens']:,}/{s['avg_completion_tokens']:,} | {s['avg_precision']:.2f} | "
+            f"{lat_display} | {s['avg_prompt_tokens']:,}/{s['avg_completion_tokens']:,} | {s['avg_precision']:.2f} | "
             f"**{cprt_str}** | {s['avg_churn']:.2f}x | {s['total_regressions']} |"
         )
 
@@ -286,7 +305,7 @@ def _build_markdown_report(
     for tid in unique_tasks:
         tm = _get_task_meta(tid, task_catalog=task_catalog)
         lines.append(
-            f"| `{tid}` | **{tm['difficulty']}** | **{tm['title']}** — {tm['summary']} | `{tm['files']}` | {tm['criteria']} |"
+            f"| `{tid}` | **{tm['difficulty']}** | **{_escape_md_cell(tm['title'])}** — {_escape_md_cell(tm['summary'])} | `{_escape_md_cell(tm['files'])}` | {_escape_md_cell(tm['criteria'])} |"
         )
 
     # Axis 1: Model-vs-Model (Same Tool)
@@ -355,12 +374,15 @@ def _build_markdown_report(
     )
     for r in records:
         badge = "PASS" if r.correctness.pass_at_1 else "FAIL"
+        badge_cell = f"**{badge}** (⏱️ TIMEOUT)" if r.economics.timed_out else f"**{badge}**"
         tm = _get_task_meta(r.meta.task, task_catalog=task_catalog)
-        hover_title = html.escape(f"{tm['title']}: {tm['summary']} ({tm['criteria']})")
+        hover_title = html.escape(f"{tm['title']}: {tm['summary']} ({tm['criteria']})").replace(
+            "|", "&#124;"
+        )
         task_cell = f'<abbr title="{hover_title}"><code>{r.meta.task}</code></abbr>'
         lines.append(
             f"| `{r.benchmark_run_id}` | {task_cell} | `{r.meta.tool}` | `{r.meta.model}` | "
-            f"**{badge}** | {r.economics.wall_clock_seconds}s | "
+            f"{badge_cell} | {r.economics.wall_clock_seconds}s | "
             f"{r.economics.prompt_tokens}/{r.economics.completion_tokens} | "
             f"+{r.hygiene.lines_added}/-{r.hygiene.lines_deleted} | "
             f"{r.hygiene.diff_churn_score}x | ${r.economics.estimated_cost_usd:.4f} |"
@@ -409,6 +431,8 @@ def _build_html_report(
         def _color_for(idx: int) -> str:
             return fallback_palette[idx % len(fallback_palette)]
 
+        w2_reg = winner_a2["total_regressions"]
+        w2_reg_label = f"{w2_reg} regression{'' if w2_reg == 1 else 's'}"
         # Build Angle 1 & Angle 2 Hero Callout Cards
         dual_angle_cards = f"""
       <div class="angle-callout-grid">
@@ -425,7 +449,7 @@ def _build_html_report(
           <div class="angle-title">Pure Accuracy + Code Quality Winner: <code>{html.escape(winner_a2['model'])}</code> ({winner_a2['quality_score']}/100)</div>
           <div class="angle-desc">
             Weights: <strong>65% Pass@1</strong> + <strong>25% Diff Surgicality (Low Churn)</strong> + <strong>10% Zero-Regression Hygiene</strong> (0% Speed/Tokens).<br/>
-            When latency &amp; token volume are ignored, <code>{html.escape(winner_a2['model'])}</code> edges into #1 with <strong>{winner_a2['pass_rate_pct']}% ({winner_a2['resolved']}/{winner_a2['runs']})</strong> Pass@1, <strong>0 regressions</strong>, and the tightest Git diffs (<strong>{winner_a2['avg_churn']:.2f}x churn</strong>).
+            When latency &amp; token volume are ignored, <code>{html.escape(winner_a2['model'])}</code> edges into #1 with <strong>{winner_a2['pass_rate_pct']}% ({winner_a2['resolved']}/{winner_a2['runs']})</strong> Pass@1, <strong>{w2_reg_label}</strong>, and the tightest Git diffs (<strong>{winner_a2['avg_churn']:.2f}x churn</strong>).
           </div>
         </div>
       </div>
@@ -452,6 +476,10 @@ def _build_html_report(
                 )
             if not badges:
                 badges.append('<span class="contender-pill">⚖️ Contender</span>')
+            if s.get("timed_out_runs", 0) > 0:
+                badges.append(
+                    f'<span class="timeout-pill">⏱️ {s["timed_out_runs"]}/{s["runs"]} Timed Out</span>'
+                )
             cprt_str = f"${s['cprt_usd']:.4f}" if s["cprt_usd"] is not None else "N/A"
             score_cards_html.append(
                 f'<div class="model-scorecard" data-a1="{s["composite_score"]}" data-a2="{s["quality_score"]}" style="border-top: 4px solid {color};">'
@@ -542,6 +570,7 @@ def _build_html_report(
                     continue
                 pct_w = max(3.0, min(100.0, (rec.economics.wall_clock_seconds / max(1.0, max_task_lat)) * 100.0))
                 status_icon = "✅" if rec.correctness.pass_at_1 else "❌"
+                timeout_mark = " ⏱️" if rec.economics.timed_out else ""
                 tok_total = rec.economics.prompt_tokens + rec.economics.completion_tokens
                 t_bars.append(
                     f'<div class="dim-bar-row">'
@@ -549,7 +578,7 @@ def _build_html_report(
                     f'  <div class="dim-track">'
                     f'    <div class="dim-fill" style="width:{pct_w:.1f}%; background:{color};"></div>'
                     f'  </div>'
-                    f'  <span class="dim-val">{status_icon} <strong>{rec.economics.wall_clock_seconds:.1f}s</strong> · {tok_total:,} tok · {rec.hygiene.diff_churn_score}x</span>'
+                    f'  <span class="dim-val">{status_icon} <strong>{rec.economics.wall_clock_seconds:.1f}s{timeout_mark}</strong> · {tok_total:,} tok · {rec.hygiene.diff_churn_score}x</span>'
                     f'</div>'
                 )
             task_chart_rows.append(
@@ -594,6 +623,7 @@ def _build_html_report(
     rows_html = []
     for idx, s in enumerate(summaries):
         cprt_str = f"${s['cprt_usd']:.4f}" if s["cprt_usd"] is not None else "N/A"
+        lat_html = _format_latency_with_timeouts(s["avg_latency_sec"], s.get("timed_out_runs", 0))
         rows_html.append(
             f"<tr>"
             f"<td><strong>⚡ {s.get('composite_score', 0.0)}</strong></td>"
@@ -601,7 +631,7 @@ def _build_html_report(
             f"<td><span class='pill tool'>{html.escape(s['tool'])}</span></td>"
             f"<td><code>{html.escape(s['model'])}</code></td>"
             f"<td><strong>{s['pass_rate_pct']}%</strong> ({s['resolved']}/{s['runs']})</td>"
-            f"<td>{s['avg_latency_sec']}s</td>"
+            f"<td>{lat_html}</td>"
             f"<td>{s['avg_prompt_tokens']:,} / {s['avg_completion_tokens']:,}</td>"
             f"<td>{s['avg_turns']}</td>"
             f"<td>{s['avg_precision']:.2f}</td>"
@@ -615,6 +645,7 @@ def _build_html_report(
     for r in records:
         status_cls = "pass" if r.correctness.pass_at_1 else "fail"
         status_label = "PASSED" if r.correctness.pass_at_1 else "FAILED"
+        timeout_badge = " <span class='status timeout'>⏱️ TIMEOUT</span>" if r.economics.timed_out else ""
         tm = _get_task_meta(r.meta.task, task_catalog=task_catalog)
         run_rows_html.append(
             f"<tr>"
@@ -624,7 +655,7 @@ def _build_html_report(
             f"</td>"
             f"<td>{html.escape(r.meta.tool)}</td>"
             f"<td><code>{html.escape(r.meta.model)}</code></td>"
-            f"<td><span class='status {status_cls}'>{status_label}</span></td>"
+            f"<td><span class='status {status_cls}'>{status_label}</span>{timeout_badge}</td>"
             f"<td>{r.economics.wall_clock_seconds}s</td>"
             f"<td>{r.efficiency.total_turns}</td>"
             f"<td>{r.economics.prompt_tokens:,} / {r.economics.completion_tokens:,}</td>"
@@ -768,6 +799,15 @@ def _build_html_report(
       font-size: 11px;
       font-weight: 700;
     }}
+    .timeout-pill {{
+      background: rgba(245, 158, 11, 0.18);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }}
     .sc-model {{ font-size: 20px; font-weight: 800; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-bottom: 10px; }}
     .dual-score-strip {{
       display: grid;
@@ -864,6 +904,7 @@ def _build_html_report(
     }}
     .status.pass {{ background: rgba(34, 197, 94, 0.2); color: var(--pass); }}
     .status.fail {{ background: rgba(239, 68, 68, 0.2); color: var(--fail); }}
+    .status.timeout {{ background: rgba(245, 158, 11, 0.2); color: #fbbf24; margin-left: 4px; }}
     code {{ background: rgba(255,255,255,0.08); padding: 2px 6px; border-radius: 4px; }}
     /* Interactive Task Hover Tooltip */
     .task-hover-wrap {{

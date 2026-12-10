@@ -15,24 +15,64 @@ from swe_ai_bench.runner import BenchmarkOrchestrator
 
 
 DEFAULT_MATRIX = [
-    MatrixEntry(tool="antigravity", model="claude-opus-5-5"),
-    MatrixEntry(tool="antigravity", model="gemini-4-neon"),
+    MatrixEntry(tool="antigravity", model="opus-5.5-high"),
+    MatrixEntry(tool="antigravity", model="gemini-4-neon-high"),
     MatrixEntry(tool="claude-code", model="claude-opus-5-5"),
 ]
 
+_ALLOWED_MATRIX_KEYS = frozenset({"tool", "model", "command_template", "env"})
+
 
 def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
-    if matrix_path is None or not matrix_path.exists():
+    if matrix_path is None:
         return list(DEFAULT_MATRIX)
-    raw = json.loads(matrix_path.read_text(encoding="utf-8"))
+    if not matrix_path.is_file():
+        raise FileNotFoundError(f"Matrix config file not found: {matrix_path}")
+    try:
+        raw = json.loads(matrix_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in matrix config {matrix_path}: {exc}") from exc
+    if not isinstance(raw, list) or len(raw) == 0:
+        raise ValueError(f"Matrix config {matrix_path} must be a non-empty JSON array.")
     entries: list[MatrixEntry] = []
-    for item in raw:
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"Matrix entry #{idx} in {matrix_path} must be a JSON object.")
+        unknown_keys = set(item.keys()) - _ALLOWED_MATRIX_KEYS
+        if unknown_keys:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} contains unsupported keys: {sorted(unknown_keys)}"
+            )
+        tool = item.get("tool")
+        model = item.get("model")
+        if not isinstance(tool, str) or not tool.strip():
+            raise ValueError(f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'tool'.")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'model'.")
+        cmd_tmpl = item.get("command_template")
+        if cmd_tmpl is not None:
+            if not isinstance(cmd_tmpl, str) or not cmd_tmpl.strip():
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' (must be null or non-empty string)."
+                )
+            cmd_tmpl = cmd_tmpl.strip()
+        if "env" in item:
+            raw_env = item["env"]
+            if not isinstance(raw_env, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str) for k, v in raw_env.items()
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'env' (must be a string->string object)."
+                )
+            env_map = dict(raw_env)
+        else:
+            env_map = {}
         entries.append(
             MatrixEntry(
-                tool=item["tool"],
-                model=item["model"],
-                command_template=item.get("command_template"),
-                env=item.get("env", {}),
+                tool=tool.strip(),
+                model=model.strip(),
+                command_template=cmd_tmpl,
+                env=env_map,
             )
         )
     return entries
@@ -92,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--brain-dir",
         type=Path,
         default=None,
-        help="Path to Antigravity brain directory (defaults to $ANTIGRAVITY_BRAIN_DIR or standard Antigravity brain directory)",
+        help="Path to Antigravity brain directory (defaults to $ANTIGRAVITY_BRAIN_DIR, or auto-scans Antigravity CLI and IDE brain directories)",
     )
     p_mon.add_argument("--limit", type=int, default=5, help="Number of recent conversations to summarize")
     p_mon.add_argument(
@@ -123,18 +163,19 @@ def _run_monitor(brain_dir: Path | None, limit: int, follow: bool, full: bool = 
     from swe_ai_bench.adapters import (
         _resolve_transcript_file,
         format_transcript_step_line,
-        resolve_brain_dir,
+        resolve_brain_dirs,
         summarize_brain_conversations,
     )
 
     max_len = 0 if full else 240
-    target_brain = resolve_brain_dir(brain_dir)
-    summaries = summarize_brain_conversations(brain_dir=target_brain, limit=limit)
+    target_brains = resolve_brain_dirs(brain_dir)
+    brains_label = ", ".join(str(p) for p in target_brains)
+    summaries = summarize_brain_conversations(brain_dir=brain_dir, limit=limit)
     if not summaries:
-        print(f"No conversations found in {target_brain}", flush=True)
+        print(f"No conversations found in {brains_label}", flush=True)
         return 0
 
-    print(f"=== Recent Conversations in {target_brain} ===", flush=True)
+    print(f"=== Recent Conversations in {brains_label} ===", flush=True)
     for item in summaries:
         cid = item["conversation_id"]
         steps = item["total_steps"]
@@ -156,26 +197,47 @@ def _run_monitor(brain_dir: Path | None, limit: int, follow: bool, full: bool = 
         return 0
 
     print("\nStreaming live transcript updates (Ctrl+C to stop)...", flush=True)
-    seen_counts: dict[str, int] = {
-        s["conversation_id"]: int(s["total_steps"]) for s in summaries
-    }
+    # Seed seen_counts across ALL existing valid transcripts in target_brains (not only top-limit summaries)
+    seen_counts: dict[str, int] = {}
+    for target_brain in target_brains:
+        if not target_brain.exists() or not target_brain.is_dir():
+            continue
+        for child in target_brain.iterdir():
+            if not child.is_dir():
+                continue
+            tpath = _resolve_transcript_file(child)
+            if not tpath.exists():
+                continue
+            conv_key = str(child.resolve())
+            try:
+                seen_counts[conv_key] = sum(
+                    1
+                    for ln in tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if ln.strip()
+                )
+            except Exception:
+                seen_counts[conv_key] = 0
+
     start = time.monotonic()
     try:
         while True:
-            if target_brain.exists():
+            for target_brain in target_brains:
+                if not target_brain.exists() or not target_brain.is_dir():
+                    continue
                 for child in target_brain.iterdir():
                     if not child.is_dir():
                         continue
                     tpath = _resolve_transcript_file(child)
                     if not tpath.exists():
                         continue
+                    conv_key = str(child.resolve())
                     try:
                         lines = [
                             ln
                             for ln in tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
                             if ln.strip()
                         ]
-                        prev = seen_counts.get(child.name, 0)
+                        prev = seen_counts.get(conv_key, 0)
                         if len(lines) > prev:
                             elapsed = time.monotonic() - start
                             for new_ln in lines[prev:]:
@@ -184,7 +246,7 @@ def _run_monitor(brain_dir: Path | None, limit: int, follow: bool, full: bool = 
                                 )
                                 if formatted:
                                     print(formatted, flush=True)
-                            seen_counts[child.name] = len(lines)
+                            seen_counts[conv_key] = len(lines)
                     except Exception:
                         pass
             time.sleep(0.3)
@@ -208,11 +270,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "run":
+        try:
+            matrix = _load_matrix_file(args.matrix)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         tasks = TaskLoader.load_tasks(args.tasks_dir)
         if not tasks:
             print(f"No tasks found in {args.tasks_dir}. Mining tasks from {args.repo} automatically...")
             tasks = GitTaskMiner(args.repo).mine_tasks(output_dir=args.tasks_dir, max_tasks=5)
-        matrix = _load_matrix_file(args.matrix)
         orchestrator = BenchmarkOrchestrator(
             repo_path=args.repo,
             tasks=tasks,

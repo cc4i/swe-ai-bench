@@ -5,6 +5,7 @@ vendor/
 .uv_cache/
 dist/
 build/
+*.egg-info/
 *.pyc
 __pycache__/
 .DS_Store
@@ -30,3 +31,5 @@ evals/last-results.json
 # Private local evaluation tasks & outputs
 .eval/
 .evals/
+bench-tasks/
+bench-results/

@@ -24,3 +24,11 @@ No design spec (`parent: none`).
 | [2026-12-10-public-release-hardening-intent.md](intent/2026-12-10-public-release-hardening-intent.md) | intent | accepted | - |
 | [2026-12-10-public-release-hardening-design.md](specs/2026-12-10-public-release-hardening-design.md) | spec | approved | - |
 | [2026-12-10-public-release-hardening-plan.md](plans/2026-12-10-public-release-hardening-plan.md) | plan | shipped | 8ff61c6 |
+
+## quickstart-antigravity-reliability
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-10-quickstart-antigravity-reliability-intent.md](intent/2026-12-10-quickstart-antigravity-reliability-intent.md) | intent | accepted | - |
+| [2026-12-10-quickstart-antigravity-reliability-design.md](specs/2026-12-10-quickstart-antigravity-reliability-design.md) | spec | approved | - |
+| [2026-12-10-quickstart-antigravity-reliability-plan.md](plans/2026-12-10-quickstart-antigravity-reliability-plan.md) | plan | shipped | a3890de |
