@@ -52,17 +52,17 @@ PYTHONPATH=src python3 -m swe_ai_bench --help
 # 1. Verify harness integrity and unit/integration tests
 make verify
 
-# 2. Mine reproducible tasks (including meta.json) from a target Git repository
+# 2. Mine reproducible tasks (including meta.json) from an existing Git repo with commit history
 swe-ai-bench mine-tasks \
-  --repo /path/to/target-repo \
+  --repo /path/to/existing-repo \
   --output bench-tasks \
   --max-tasks 10
 
-# 3. Run the (Tool x Model x Task) benchmark matrix (bench-tasks/ and bench-results/ are gitignored)
+# 3. Run the benchmark matrix (antigravity-only quickstart; use examples/matrix.example.json for cross-tool)
 swe-ai-bench run \
-  --repo /path/to/target-repo \
+  --repo /path/to/existing-repo \
   --tasks-dir bench-tasks \
-  --matrix examples/matrix.example.json \
+  --matrix examples/matrix.antigravity.example.json \
   --output-dir bench-results \
   --test-cmd "pytest -q"
 
@@ -73,7 +73,10 @@ swe-ai-bench report \
   --tasks-dir bench-tasks
 ```
 
-> **Quickstart tips**: If `swe-ai-bench` is not on your `PATH`, substitute `PYTHONPATH=src python3 -m swe_ai_bench` for `swe-ai-bench`. Run `agy models` to inspect valid `antigravity` (`agy`) model slugs and effort tiers (e.g. `opus-5.5-high`, `gemini-4-neon-high`). On polyglot monorepos or repositories with single-line commit subjects, curate mined `prompt.md` files and add per-task `test_cmd.txt` overrides as needed.
+> **Quickstart tips**:
+> - **Check installed CLI harnesses**: Every tool in `--matrix` must be installed and authenticated on `PATH` (verify with `which agy claude codex`); missing binaries exit with code `127`. Start with `examples/matrix.antigravity.example.json` (`agy` only: `opus-5.5-high` vs. `gemini-4-neon-high`) if `claude` or `codex` is not installed on your machine, and switch to `examples/matrix.example.json` once all three CLIs are available.
+> - **Target an existing repo with commit history**: `mine-tasks` scans the last 100 non-merge commits that modify both source and test files and skips the initial/root commit. Point `--repo` at an existing active repository (rather than a fresh 1–2 commit starter repo) so it can mine a useful batch of tasks.
+> - **CLI invocation & task curation**: If `swe-ai-bench` is not on your `PATH`, substitute `PYTHONPATH=src python3 -m swe_ai_bench`. Run `agy models` to inspect valid `antigravity` (`agy`) slugs and effort tiers. On polyglot monorepos or single-line commit subjects, curate mined `prompt.md` files and add per-task `test_cmd.txt` overrides as needed.
 
 ---
 
@@ -220,7 +223,7 @@ Pass a global `--test-cmd` to `swe-ai-bench run` or place a per-task override in
 
 ## How to Configure Models & Tool Harnesses
 
-Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see `examples/matrix.example.json`). Explicit `--matrix` paths are validated fail-fast before task loading or auto-mining (missing or schema-invalid files exit with code `2`). If `--matrix` is omitted, `DEFAULT_MATRIX` runs `antigravity` (`opus-5.5-high`, `gemini-4-neon-high`) and `claude-code` (`claude-opus-5-5`). Use `agy models` to list available `antigravity` model slugs and effort levels (`-low`, `-medium`, `-high`, `-xhigh`, `-max`).
+Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see `examples/matrix.antigravity.example.json` for a fast `agy`-only comparison, or `examples/matrix.example.json` for cross-tool runs when `agy`, `claude`, and `codex` are all installed). Explicit `--matrix` paths are validated fail-fast before task loading or auto-mining (missing or schema-invalid files exit with code `2`). If `--matrix` is omitted, `DEFAULT_MATRIX` runs `antigravity` (`opus-5.5-high`, `gemini-4-neon-high`) and `claude-code` (`claude-opus-5-5`). Use `agy models` to list available `antigravity` model slugs and effort levels (`-low`, `-medium`, `-high`, `-xhigh`, `-max`).
 
 ### `matrix.json` Schema
 
@@ -270,7 +273,8 @@ Example `examples/matrix.example.json`:
 | :--- | :--- |
 | `src/swe_ai_bench/` | Core package (`cli.py`, `runner.py`, `sandbox.py`, `adapters.py`, `miner.py`, `telemetry.py`, `report.py`, `models.py`) |
 | `tests/` | Unit and Git worktree integration tests |
-| `examples/matrix.example.json` | Sample 4-entry cross-tool and cross-model benchmark matrix |
+| `examples/matrix.antigravity.example.json` | Fast 2-entry `antigravity`-only (`agy`) model comparison matrix (`opus-5.5-high` vs. `gemini-4-neon-high`) |
+| `examples/matrix.example.json` | Sample 4-entry cross-tool and cross-model benchmark matrix (`agy`, `claude`, `codex`) |
 | `examples/tasks/TASK-001-fix-discount-rounding/` | Complete 6-file synthetic benchmark task template |
 | `docs/specs/001-initial-mvp.md` | Initial MVP specification ([roadmap](docs/plans/00-ROADMAP.md)) |
 | `docs/specs/2026-12-10-public-release-hardening-design.md` | Public release hardening specification |

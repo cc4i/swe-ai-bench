@@ -2,7 +2,7 @@
 slug: quickstart-antigravity-reliability
 kind: plan
 status: shipped
-shipped: a3890de
+shipped: 5402334
 approved_by: @cc4i
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-quickstart-antigravity-reliability-design.md
@@ -107,6 +107,7 @@ Audited across `src/swe_ai_bench/` and `tests/` prior to planning:
 | `tests/test_runner_and_report.py` | Modify | Update/add tests for `AntigravityAdapter` `--output-format json`, updated `DEFAULT_MATRIX` + `examples/matrix.example.json` validation, fail-fast missing/invalid `--matrix` before mining, multi-dir `monitor` skipping non-transcript dirs + full `seen_counts` seeding, `_run_command_in_worktree()` `.venv/bin` `PATH`/`VIRTUAL_ENV`, report timeout badges + Contender preservation, dynamic Angle 2 regressions, and pipe escaping |
 | `.gitignore` | Modify | Ignore `bench-tasks/` and `bench-results/` Quickstart output directories |
 | `examples/matrix.example.json` | Modify | Update `antigravity` model slugs to `opus-5.5-high` and `gemini-4-neon-high` |
+| `examples/matrix.antigravity.example.json` | Create | Provide ready-to-run Antigravity-only (`agy`) Quickstart comparison matrix (`opus-5.5-high` vs `gemini-4-neon-high`) for environments without `claude`/`codex` installed |
 | `README.md` | Modify | Update Installation (`uv`/venv/module run), Quickstart, `DEFAULT_MATRIX`, `examples/matrix.example.json`, `agy --output-format json`, 31-key pricing table, `mine-tasks` `meta.json`, monorepo `.venv`/`test_cmd.txt` guidance, and dual-dir `ANTIGRAVITY_BRAIN_DIR` docs (Rule 8 & `check_agents_md.py` clean) |
 | `docs/FEATURE-MAP.md` | Modify | Update Section 3 CLI inventory for `mine-tasks` (`meta.json`), `run` (fail-fast `--matrix`, `.venv` preservation), and `monitor` (multi-dir brain scanning) |
 | `docs/references/lessons.md` | Modify | Append post-mortem lesson on live CLI adapter verification (flags, brain discovery, and sandbox `.venv` lifecycle; Rule 8 clean) |

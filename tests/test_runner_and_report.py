@@ -224,6 +224,14 @@ class TestRunnerAndReport(unittest.TestCase):
                 ("codex", "gpt-5.2"),
             ],
         )
+        agy_only_matrix = _load_matrix_file(Path("examples/matrix.antigravity.example.json"))
+        self.assertEqual(
+            [(e.tool, e.model) for e in agy_only_matrix],
+            [
+                ("antigravity", "opus-5.5-high"),
+                ("antigravity", "gemini-4-neon-high"),
+            ],
+        )
         parser = build_parser()
         help_text = parser.format_help()
         self.assertIn("swe-ai-bench", help_text)

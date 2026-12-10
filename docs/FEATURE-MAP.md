@@ -1,6 +1,6 @@
 # Benchmark AI for SWE Feature Map
 
-**Verified against `a3890de` (2026-12-10).**
+**Verified against `5402334` (2026-12-10).**
 
 Living user-facing and developer-facing surface inventory for **Benchmark AI for SWE**.
 `.sdlc/scripts/check_feature_map.py` enforces that branches modifying surface paths defined in `.sdlc/surface.json` update this file (or provide a `Feature-map: none - <reason>` git commit trailer).
