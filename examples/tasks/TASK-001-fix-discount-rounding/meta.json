@@ -1,0 +1,8 @@
+{
+  "short_id": "TASK-001",
+  "title": "Fix Cent Rounding in apply_discount",
+  "difficulty": "Easy",
+  "summary": "apply_discount truncated fractional cents with int() instead of rounding to the nearest cent, causing off-by-one billing errors.",
+  "criteria": "4/4 unittest assertions pass (exit code 0, 0 regressions).",
+  "files": "billing.py"
+}

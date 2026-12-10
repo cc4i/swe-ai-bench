@@ -1,0 +1,377 @@
+"""Headless CLI Tool Adapters for Antigravity (agy), Claude Code (claude), and custom commands."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import threading
+import time
+from typing import Any
+
+from swe_ai_bench.models import MatrixEntry
+
+DEFAULT_BRAIN_PARTS: tuple[str, str, str] = ("." + "gemini", "antigravity", "brain")
+
+
+def resolve_brain_dir(brain_dir: Path | None = None) -> Path:
+    """Resolve the Antigravity brain directory from explicit path, env var, or home default."""
+    if brain_dir is not None:
+        return brain_dir
+    env_dir = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home().joinpath(*DEFAULT_BRAIN_PARTS)
+
+
+def _summarize_tool_call(tc: dict[str, Any]) -> str:
+    tname = tc.get("name", "unknown")
+    args = tc.get("args") or {}
+    if not isinstance(args, dict):
+        return tname
+    detail = (
+        args.get("CommandLine")
+        or args.get("TargetFile")
+        or args.get("AbsolutePath")
+        or args.get("SearchPath")
+        or args.get("Query")
+        or args.get("toolAction")
+        or ""
+    )
+    if detail:
+        detail_str = str(detail).strip().replace("\n", " ")
+        if "/" in detail_str and not detail_str.startswith("python") and " " not in detail_str:
+            detail_str = Path(detail_str).name
+        if len(detail_str) > 80:
+            detail_str = detail_str[:77] + "..."
+        return f"{tname}({detail_str})"
+    return tname
+
+
+def format_transcript_step_line(
+    raw_line: str, conv_id: str, elapsed: float, max_text_len: int = 240
+) -> str | None:
+    """Format a single JSONL step from transcript.jsonl into a human-readable progress string with thinking & output."""
+    line_s = raw_line.strip()
+    if not line_s:
+        return None
+    try:
+        data = json.loads(line_s)
+    except Exception:
+        return None
+    step_idx = data.get("step_index", "?")
+    stype = data.get("type", "UNKNOWN")
+    status = data.get("status", "")
+    tool_calls = data.get("tool_calls") or []
+    tools_desc: list[str] = []
+    for tc in tool_calls:
+        if isinstance(tc, dict) and tc.get("name"):
+            tools_desc.append(_summarize_tool_call(tc))
+    tools_suffix = f" | tools={tools_desc}" if tools_desc else ""
+    out_lines = [
+        f"  ↳ [{elapsed:5.1f}s] conv={conv_id[:8]} | Step #{step_idx} {stype} ({status}){tools_suffix}"
+    ]
+
+    thinking = str(data.get("thinking") or "").strip()
+    if thinking:
+        clean_think = " ".join(thinking.split())
+        if max_text_len > 0 and len(clean_think) > max_text_len:
+            clean_think = clean_think[:max_text_len] + "..."
+        out_lines.append(f"      💭 Think: {clean_think}")
+
+    content = str(data.get("content") or "").strip()
+    if content and stype != "USER_INPUT":
+        clean_content = " ".join(content.split())
+        if max_text_len > 0 and len(clean_content) > max_text_len:
+            clean_content = clean_content[:max_text_len] + "..."
+        out_lines.append(f"      💬 Output: {clean_content}")
+
+    return "\n".join(out_lines)
+
+
+def _resolve_transcript_file(conv_dir: Path) -> Path:
+    logs_dir = conv_dir / ".system_generated" / "logs"
+    full_path = logs_dir / "transcript_full.jsonl"
+    if full_path.exists():
+        return full_path
+    return logs_dir / "transcript.jsonl"
+
+
+def summarize_brain_conversations(
+    brain_dir: Path | None = None, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Return a summary of the most recently active conversations in the Antigravity brain directory."""
+    target_dir = resolve_brain_dir(brain_dir)
+    if not target_dir.exists():
+        return []
+    candidates: list[tuple[float, Path, Path]] = []
+    for child in target_dir.iterdir():
+        if not child.is_dir():
+            continue
+        transcript = _resolve_transcript_file(child)
+        mtime = transcript.stat().st_mtime if transcript.exists() else child.stat().st_mtime
+        candidates.append((mtime, child, transcript))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    summaries: list[dict[str, Any]] = []
+    for mtime, conv_dir, transcript in candidates[:limit]:
+        conv_id = conv_dir.name
+        total_steps = 0
+        last_step_index: Any = None
+        last_type = "NONE"
+        last_status = "UNKNOWN"
+        last_tools: list[str] = []
+        last_thinking = ""
+        last_output = ""
+        if transcript.exists():
+            try:
+                lines = [ln for ln in transcript.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                total_steps = len(lines)
+                if lines:
+                    last_obj = json.loads(lines[-1])
+                    last_step_index = last_obj.get("step_index")
+                    last_type = last_obj.get("type", "UNKNOWN")
+                    last_status = last_obj.get("status", "UNKNOWN")
+                    last_thinking = " ".join(str(last_obj.get("thinking") or "").split())[:160]
+                    last_output = " ".join(str(last_obj.get("content") or "").split())[:160]
+                    last_tools = [
+                        _summarize_tool_call(tc)
+                        for tc in (last_obj.get("tool_calls") or [])
+                        if isinstance(tc, dict) and tc.get("name")
+                    ]
+            except Exception:
+                pass
+        summaries.append(
+            {
+                "conversation_id": conv_id,
+                "total_steps": total_steps,
+                "last_step_index": last_step_index,
+                "last_type": last_type,
+                "last_status": last_status,
+                "last_tools": last_tools,
+                "last_thinking": last_thinking,
+                "last_output": last_output,
+                "mtime": mtime,
+                "transcript_path": str(transcript),
+            }
+        )
+    return summaries
+
+
+class BaseToolAdapter:
+    """Base adapter interface for autonomous CLI agent harnesses."""
+
+    def build_command_and_env(
+        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        raise NotImplementedError
+
+    def execute(
+        self,
+        worktree_path: Path,
+        prompt: str,
+        model: str,
+        timeout_seconds: int = 300,
+        extra_env: dict[str, str] | None = None,
+        stream_progress: bool = True,
+        brain_dir: Path | None = None,
+        step_callback: Any = None,
+    ) -> dict[str, Any]:
+        cmd, env = self.build_command_and_env(prompt=prompt, model=model, extra_env=extra_env)
+        start = time.monotonic()
+        wall_start = time.time()
+        target_brain = resolve_brain_dir(brain_dir)
+        seen_counts: dict[str, int] = {}
+        pre_existing_convs: set[str] = set()
+        if target_brain.exists():
+            for child in target_brain.iterdir():
+                if child.is_dir():
+                    pre_existing_convs.add(child.name)
+                tpath = _resolve_transcript_file(child)
+                if tpath.exists():
+                    try:
+                        seen_counts[child.name] = len(tpath.read_bytes().splitlines())
+                    except Exception:
+                        seen_counts[child.name] = 0
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=worktree_path,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            wall_clock = round(time.monotonic() - start, 2)
+            return {
+                "wall_clock_seconds": wall_clock,
+                "timed_out": False,
+                "tool_exit_code": 127,
+                "stdout": "",
+                "stderr": f"CLI executable not found: {exc}",
+            }
+
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        def _drain(pipe: Any, sink: list[str]) -> None:
+            try:
+                for line in iter(pipe.readline, ""):
+                    sink.append(line)
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        last_heartbeat = start
+        last_tick = 0.0
+        timed_out = False
+        full_transcript = env.get("BENCHMARK_FULL_TRANSCRIPT") in ("1", "true", "TRUE")
+        step_max_len = 0 if full_transcript else 240
+        active_conv_steps = 0
+
+        while proc.poll() is None:
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_seconds:
+                timed_out = True
+                proc.kill()
+                break
+
+            if stream_progress and target_brain.exists():
+                for child in target_brain.iterdir():
+                    if not child.is_dir():
+                        continue
+                    if brain_dir is None and child.name in pre_existing_convs:
+                        continue
+                    tpath = _resolve_transcript_file(child)
+                    if not tpath.exists():
+                        continue
+                    try:
+                        if tpath.stat().st_mtime < wall_start - 1.0:
+                            continue
+                        lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        prev_idx = seen_counts.get(child.name, 0)
+                        if len(lines) > prev_idx:
+                            active_conv_steps = len(lines)
+                            for new_ln in lines[prev_idx:]:
+                                formatted = format_transcript_step_line(
+                                    new_ln,
+                                    conv_id=child.name,
+                                    elapsed=elapsed,
+                                    max_text_len=step_max_len,
+                                )
+                                if formatted:
+                                    print(formatted, flush=True)
+                                    if step_callback is not None:
+                                        step_callback(formatted, elapsed, active_conv_steps)
+                            seen_counts[child.name] = len(lines)
+                            last_heartbeat = time.monotonic()
+                    except Exception:
+                        pass
+
+                if step_callback is not None and (elapsed - last_tick >= 1.0):
+                    step_callback(None, elapsed, active_conv_steps)
+                    last_tick = elapsed
+
+                if time.monotonic() - last_heartbeat >= 15.0:
+                    hb_msg = f"  ↳ [{elapsed:5.1f}s] Agent running... (steps={active_conv_steps})"
+                    print(hb_msg, flush=True)
+                    last_heartbeat = time.monotonic()
+
+            time.sleep(0.2)
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        wall_clock = round(time.monotonic() - start, 2)
+        return {
+            "wall_clock_seconds": wall_clock,
+            "timed_out": timed_out,
+            "tool_exit_code": -1 if timed_out else (proc.returncode if proc.returncode is not None else 0),
+            "stdout": "".join(stdout_chunks),
+            "stderr": "".join(stderr_chunks),
+        }
+
+
+class AntigravityAdapter(BaseToolAdapter):
+    """Headless CLI adapter for Google Antigravity (`agy`)."""
+
+    def build_command_and_env(
+        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        cmd = [
+            "agy",
+            "-p",
+            prompt,
+            "--model",
+            model,
+            "--dangerously-skip-permissions",
+        ]
+        return cmd, env
+
+
+class ClaudeCodeAdapter(BaseToolAdapter):
+    """Headless CLI adapter for Anthropic Claude Code (`claude`)."""
+
+    def build_command_and_env(
+        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        env = os.environ.copy()
+        env["ANTHROPIC_MODEL"] = model
+        env["CLAUDE_MODEL"] = model
+        if extra_env:
+            env.update(extra_env)
+        cmd = [
+            "claude",
+            "-p",
+            prompt,
+            "--dangerously-skip-permissions",
+        ]
+        return cmd, env
+
+
+class CommandTemplateAdapter(BaseToolAdapter):
+    """Configurable CLI adapter supporting custom command templates (or test/mock scripts)."""
+
+    def __init__(self, command_template: str) -> None:
+        self.command_template = command_template
+
+    def build_command_and_env(
+        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        env = os.environ.copy()
+        env["BENCHMARK_MODEL"] = model
+        env["BENCHMARK_PROMPT"] = prompt
+        if extra_env:
+            env.update(extra_env)
+        rendered = self.command_template.replace("{model}", model).replace("{prompt}", prompt)
+        cmd = shlex.split(rendered)
+        return cmd, env
+
+
+def create_adapter(entry: MatrixEntry) -> BaseToolAdapter:
+    """Factory returning the appropriate tool adapter for a MatrixEntry."""
+    if entry.command_template:
+        return CommandTemplateAdapter(entry.command_template)
+    tool_norm = entry.tool.lower().strip()
+    if tool_norm in ("antigravity", "agy"):
+        return AntigravityAdapter()
+    if tool_norm in ("claude-code", "claude"):
+        return ClaudeCodeAdapter()
+    raise ValueError(
+        f"Unsupported tool '{entry.tool}'. Use 'antigravity', 'claude-code', or provide a command_template."
+    )

@@ -1,0 +1,11 @@
+diff --git a/billing.py b/billing.py
+index 1111111..2222222 100644
+--- a/billing.py
++++ b/billing.py
+@@ -1,5 +1,5 @@
+ def apply_discount(amount_cents: int, discount_percent: float) -> int:
+     if amount_cents < 0 or not (0.0 <= discount_percent <= 100.0):
+         raise ValueError("amount_cents must be >= 0 and discount_percent in [0, 100]")
+-    discount = int(amount_cents * (discount_percent / 100.0))
++    discount = round(amount_cents * (discount_percent / 100.0))
+     return amount_cents - discount

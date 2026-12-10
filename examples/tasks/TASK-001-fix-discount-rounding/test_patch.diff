@@ -1,0 +1,28 @@
+diff --git a/tests/test_billing.py b/tests/test_billing.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/tests/test_billing.py
+@@ -0,0 +1,22 @@
++import unittest
++
++from billing import apply_discount
++
++
++class TestApplyDiscount(unittest.TestCase):
++    def test_rounds_fractional_cents_up(self) -> None:
++        self.assertEqual(apply_discount(199, 15.0), 169)
++
++    def test_rounds_fractional_cents_down(self) -> None:
++        self.assertEqual(apply_discount(333, 10.0), 300)
++
++    def test_exact_discount_amount(self) -> None:
++        self.assertEqual(apply_discount(1000, 12.5), 875)
++
++    def test_zero_and_full_discount_bounds(self) -> None:
++        self.assertEqual(apply_discount(250, 0.0), 250)
++        self.assertEqual(apply_discount(250, 100.0), 0)
++
++
++if __name__ == "__main__":
++    unittest.main()

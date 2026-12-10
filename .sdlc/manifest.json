@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "layout": "tidy",
+  "bootstrap_version": "1.1.0",
+  "project_name": "Benchmark AI for SWE",
+  "stack": "python",
+  "detected_stacks": [],
+  "components": [
+    "baseline",
+    "surfaces",
+    "gates",
+    "ci"
+  ],
+  "with_live_gate": false,
+  "with_eval_integrity": false,
+  "with_ci": true,
+  "tools": [
+    "antigravity",
+    "claude"
+  ],
+  "updated_at": "2026-12-09T11:44:56Z",
+  "files": {
+    ".agents/agents/architect.md": {
+      "sha256": "f92e119f2a4a6918a8e45c15b5be26a2beb3b2f5a45cd36daed1cfd5fe49a963",
+      "ownership": "managed"
+    },
+    ".agents/agents/engineer.md": {
+      "sha256": "d7540c92e6c6136810eccc13523ecf43a83a3ccf6a6b5b86c8f2d9517c12ee10",
+      "ownership": "managed"
+    },
+    ".agents/agents/product-owner.md": {
+      "sha256": "b74763dbbb5705fbd7e1c339fe4a8edd1a01580d4625a051b0d0773238726873",
+      "ownership": "managed"
+    },
+    ".agents/agents/verifier.md": {
+      "sha256": "c680de03059ee5ba5a843a837f32a2459aa1381e664308dea87d3f30117bbed5",
+      "ownership": "managed"
+    },
+    ".agents/hooks.json": {
+      "sha256": "99b56e78a3a68018fe44173288b3557c4a7dfa913420bdd8fe90e57224862f0f",
+      "ownership": "user-owned"
+    },
+    ".agents/skills/adopt-sdlc/SKILL.md": {
+      "sha256": "3e972b22828ad889188d4533c66e87ddb5561f9d5190a30f95e472af8627c95d",
+      "ownership": "managed"
+    },
+    ".agents/skills/adversarial-review/SKILL.md": {
+      "sha256": "2054349dbf347276432b6b8c256741d58d00850d9f17a22e6b26465a68bf579c",
+      "ownership": "managed"
+    },
+    ".agents/skills/bug-fix/SKILL.md": {
+      "sha256": "53fb960e505c3d5ab2f1f8e63b8d7fc161ece5a1dfd2ab4b4a67a4969720e3e3",
+      "ownership": "managed"
+    },
+    ".agents/skills/drift-report/SKILL.md": {
+      "sha256": "6460fc6d71f6253102cf2c697e14e12226de08b4a85df4167014c90d611f1f67",
+      "ownership": "managed"
+    },
+    ".agents/skills/intent-capture/SKILL.md": {
+      "sha256": "febdfab5a25ae8b9d069dc7b9f4058a6e129508aa7f6ce3e8e61886eb518ec24",
+      "ownership": "managed"
+    },
+    ".agents/skills/plan-author/SKILL.md": {
+      "sha256": "bf6ed6d885f004b41491e82b00a203c5cad66533fd813dd1d48ca07157f4a382",
+      "ownership": "managed"
+    },
+    ".agents/skills/pr-review/SKILL.md": {
+      "sha256": "ac8910c2a24a0c0eac902787477c3c266efb7b1db845bd7d4d475a9f3899c5e4",
+      "ownership": "managed"
+    },
+    ".agents/skills/secure-api-design/SKILL.md": {
+      "sha256": "75ecb68828e2943e70c5398207c0273b88080d9f3748e4ec4ae01c64b3b868ce",
+      "ownership": "managed"
+    },
+    ".agents/skills/secure-api-design/checklist.md": {
+      "sha256": "9fa2ae79a7967349449238d73c7542923ac2ea9ac094f11a4bf4d72666549d85",
+      "ownership": "managed"
+    },
+    ".agents/skills/spec-architect/SKILL.md": {
+      "sha256": "5f5753a50e82ac2b2c04258760fb3294cd4302e0f8da03a57a00060558b70bba",
+      "ownership": "managed"
+    },
+    ".agents/skills/tdd/SKILL.md": {
+      "sha256": "c55a52443cbeef849254a6393f113b9e31c5c675e6e2730bdc3561530cc72abc",
+      "ownership": "managed"
+    },
+    ".agents/skills/tdd/mocking.md": {
+      "sha256": "52c0802f77447b8a2a9441b6d505927f42d9797f5f79a9f094b71a1c4e69ff47",
+      "ownership": "managed"
+    },
+    ".agents/skills/tdd/tests.md": {
+      "sha256": "ca66edc9976cd8d8840318dac92754a0dc0dc73904cb6ab3738c63b62d519c9d",
+      "ownership": "managed"
+    },
+    ".agents/skills/verifier-loop/SKILL.md": {
+      "sha256": "2d82fc11af8bb52d8e21cd0589d8af776b5f14bdcbb229c37c67c6bd4e88d16e",
+      "ownership": "managed"
+    },
+    ".claude/agents": {
+      "ownership": "managed",
+      "symlink_target": "../.agents/agents"
+    },
+    ".claude/settings.json": {
+      "sha256": "87123755663a09cd63cf172f45a1ea8af8337ce4fc306869d79834eb714327ac",
+      "ownership": "user-owned"
+    },
+    ".claude/skills": {
+      "ownership": "managed",
+      "symlink_target": "../.agents/skills"
+    },
+    ".editorconfig": {
+      "sha256": "85ba52501a361f648732f90126a2ad1c4969a0aeeea0be2c06af4913ea079d4c",
+      "ownership": "user-owned"
+    },
+    ".githooks/pre-commit": {
+      "sha256": "961b6f393b08bff15d4f7330b5fb49a83e0fbd9846f24480b3b4da65938d64ea",
+      "ownership": "managed"
+    },
+    ".githooks/pre-push": {
+      "sha256": "5fc79d19b59be615e16ca7151e3f808cff2bf01fd99ab8882d7204054530a12d",
+      "ownership": "managed"
+    },
+    ".github/dependabot.yml": {
+      "sha256": "32ba381aad42294d4485f5c0ea6046173a6194163d943f35d657fbd0c0cdb162",
+      "ownership": "user-owned"
+    },
+    ".github/workflows/sdlc-ci.yml": {
+      "sha256": "95c7c31e728abcc77bc0944f540f43e60453decfb555f25ba73619d6d66368e8",
+      "ownership": "managed"
+    },
+    ".gitignore": {
+      "sha256": "4dcca2bf25c671f2b484ecd29ec2a039d08d8e9cc1e8fbe29fbe79badd3bc0a9",
+      "ownership": "user-owned"
+    },
+    ".sdlc/bands.yaml": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    ".sdlc/boundaries.json": {
+      "sha256": "9e0c7cd7ba30bb8d77008a08533f2e76ab3778bf755b85d16fa2a4c489f5d6ff",
+      "ownership": "user-owned"
+    },
+    ".sdlc/guard.json": {
+      "sha256": "109d7ecd584fa8541e8679eb0eeebedf37000f1f0cacb43dc212ad6d5cbbfda4",
+      "ownership": "user-owned"
+    },
+    ".sdlc/scripts/agent_guard.py": {
+      "sha256": "d61ee7cddbbc33e874552323de4ef8075d07fac5b16002529b8cd924a25f25d3",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/agent_surfaces.py": {
+      "sha256": "f2eef769d6759c10798be4836878f91e4da3817b3957a2b8b467eb93fb30af30",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check-artifacts.sh": {
+      "sha256": "f9a6f865842cbc282b26095aed9a035aa5811f3a21417b53131e3260693f008f",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check-control-bands.py": {
+      "sha256": "d7cf3ca4afcb70c771ccc7ce7bc52ef726c5cc89a413dfaa647a0d82e40fd456",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_affected_tests.py": {
+      "sha256": "76e1d2ec97a6691997e20c05c38a6e593810276cf9899307cb9ad9cc9e39025b",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_agents_md.py": {
+      "sha256": "cae6b370e671396b93c91d4490541b26e0ec25a66052789a53ce04dcdbde3d34",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_boundaries.py": {
+      "sha256": "67026c0bb0080d722b893508b97f16cac91e8eae96a3eb7bcca4451cd690cc59",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_docs_chain.py": {
+      "sha256": "e4dba1e1b608ecdacb7a2ce0d43a70cdca46c3514a7757b3311a240761fc3b9a",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_feature_map.py": {
+      "sha256": "acab7b4856341089cb786fd2d40944599d242bc7f5da475243423eb273dbbf75",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_todos.py": {
+      "sha256": "0d6e515ecac96961dd658bf2d5250dc3ddc1ffb96803f831267d2bd07e32b989",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/generate_docs_index.py": {
+      "sha256": "315e231e38f3d9519845f2e187c440af06486023e0154c237b9cc97e5defa7e9",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/install-hooks.sh": {
+      "sha256": "d46427c7bdc64a45c7f0482e4275dde303614cd91ffcda72553556bd36476460",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/mypy_ratchet.py": {
+      "sha256": "59aeb1e310d60ea63cc68a6f394f51219d0f6290d03038a13d776c94ff4ad162",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/new-intent.sh": {
+      "sha256": "82225074c963daf416d26e43402f52d5af546843664c79b9acc68bf877c9baa0",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/sdlc_doctor.py": {
+      "sha256": "facf010457867e08886c0263dcb7dcd29d64fb7865a057d93402083294c65085",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/update-sdlc.sh": {
+      "sha256": "02d134267a07187c67f652bd87a8c9f16e48b6cda02c12a43cc1ed5200b6dde2",
+      "ownership": "managed"
+    },
+    ".sdlc/surface.json": {
+      "sha256": "3bfb919e6b2bfcf9a596767f37899c768e66f6ea3cf7ecc5daedfe6759f42421",
+      "ownership": "user-owned"
+    },
+    "AGENTS.md": {
+      "sha256": "9a79e7171724aee49e8501f6dea4c5ad8c1d2dfebc1d4365bef419ffea8c3f9f",
+      "ownership": "user-owned"
+    },
+    "CLAUDE.md": {
+      "sha256": "70170a61f0243a7ba8398ab95557f4301bcd2914c97817edb133cef7cdfad627",
+      "ownership": "user-owned"
+    },
+    "Makefile": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "README.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/FEATURE-MAP.md": {
+      "sha256": "76cb1874ba48402d68ae396118f92a3cf9a333aa36c1e1010f3ee8f1390ad312",
+      "ownership": "user-owned"
+    },
+    "docs/REVIEW.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/intent/README.md": {
+      "sha256": "2e13681bc7c0a78ce09bd80c92acfc3401a3a5a062a9a14adb889f9027980808",
+      "ownership": "managed"
+    },
+    "docs/plans/00-ROADMAP.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/plans/README.md": {
+      "sha256": "ed0d73e4e04829afaf3304909ab5ca123c8f130502fb52a6dd40e15703151e61",
+      "ownership": "managed"
+    },
+    "docs/references/companion-plugins.md": {
+      "sha256": "e2230fdcaf671cd58f24e70860e2bc68d15458021811c70ddcd0ea45530586fd",
+      "ownership": "managed"
+    },
+    "docs/references/lessons.md": {
+      "sha256": "52d7938cdacea6a539e71cad8480e496a6f26be2b1c855c0a1a13ae1ea609b1e",
+      "ownership": "user-owned"
+    },
+    "docs/references/operational-recipes.md": {
+      "sha256": "1b6d894d2ec37283345e96bc65226d7a8d2188c81b92ee097b4b5d20c86d1978",
+      "ownership": "user-owned"
+    },
+    "docs/specs/README.md": {
+      "sha256": "186218b2289b66108658fd575f433188453809d48b9c05036f694d727e9a50fe",
+      "ownership": "managed"
+    },
+    "docs/templates/incident-intent.template.md": {
+      "sha256": "40390b7fcd504efb38c61e8aceb470bb2fa24ade7bcd24cda371d6ca55613edc",
+      "ownership": "managed"
+    },
+    "docs/templates/intent.template.md": {
+      "sha256": "4d545fee125b898e499fde88bdf5294a8cfb85eed279034425495efb7aeb6094",
+      "ownership": "managed"
+    },
+    "docs/templates/plan.template.md": {
+      "sha256": "c3f26482e834f50146062a94f313e6d3abb3b88f115f411948786e14ad6a890d",
+      "ownership": "managed"
+    },
+    "docs/templates/review.template.md": {
+      "sha256": "b4aee1ed0f17c79fb3d1d052fca7b4bb14fc01191027eb14a1a68b095e2647b5",
+      "ownership": "managed"
+    },
+    "docs/templates/spec.template.md": {
+      "sha256": "42b0e3debaffc0d51fa422ca663d38f29357cabfffb07275f761dd12775a43cc",
+      "ownership": "managed"
+    },
+    "evals/README.md": {
+      "sha256": "90a3d57fb1e5d1f6fe3bdefa42c808e249828723a37464c9bab6a8e5cf66f7d1",
+      "ownership": "managed"
+    },
+    "evals/eval-config.json": {
+      "sha256": "78b5759fe6d9b41972fa27d523eea4a54d1326f7cfb1e8b6ab997f6bbf35d2ad",
+      "ownership": "managed"
+    },
+    "evals/run_evals.py": {
+      "sha256": "d8d6ca5545a9914a4c2b985657a1c63ed07437df785ba687336d22de69155636",
+      "ownership": "managed"
+    }
+  }
+}
