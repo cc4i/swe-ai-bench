@@ -1,7 +1,8 @@
 ---
 slug: public-release-hardening
 kind: plan
-status: approved
+status: shipped
+shipped: 8ff61c6
 approved_by: @cc4i
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-public-release-hardening-design.md
@@ -142,7 +143,7 @@ parent: docs/specs/2026-12-10-public-release-hardening-design.md
 - [x] **Step 4.3**: Rename `release/v1.0.0-clean` to `main`, expire reflogs and run `git gc --prune=now`, verify `git rev-list --all --count == 2`, zero-leak git object scan, `make verify`, `make eval`, and `make doctor` (awaiting human confirmation before any remote push/branch deletion).
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 

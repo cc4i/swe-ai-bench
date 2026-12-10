@@ -1,7 +1,8 @@
 ---
 slug: adopt-sdlc-v1-1
 kind: plan
-status: approved
+status: shipped
+shipped: 8ff61c6
 approved_by: @cc4i
 approved_on: 2026-12-09
 parent: none
@@ -56,7 +57,7 @@ parent: none
 - [x] **Step 3.3**: Run `make doctor`, `make verify`, `make verify-fast`, `make eval`, `make audit`, `make check-bands`, and Stop gate check; confirm zero failures.
 
 ### Execution Group 4: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 
