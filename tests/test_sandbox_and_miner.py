@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,14 +9,15 @@ from unittest.mock import patch
 
 from swe_ai_bench.miner import GitTaskMiner, TaskLoader, init_task_scaffold
 from swe_ai_bench.report import load_task_catalog
-from swe_ai_bench.sandbox import WorktreeSandbox
+from swe_ai_bench.sandbox import WorktreeSandbox, _clean_git_env
 
 
 def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
     """Create a real Git repo with C1 (buggy code) and C2 (fix + test)."""
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
-    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=repo_dir, check=True)
+    git_env = _clean_git_env()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, env=git_env, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=repo_dir, env=git_env, check=True)
 
     (repo_dir / "src").mkdir(parents=True, exist_ok=True)
     (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
@@ -34,10 +36,10 @@ def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
         "        self.assertEqual(apply_discount(100.0, 0.0), 100.0)\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Initial commit with pricing module"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "Initial commit with pricing module"], cwd=repo_dir, env=git_env, check=True, capture_output=True)
     c1_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=git_env, check=True, capture_output=True, text=True
     ).stdout.strip()
 
     # C2: Fix percentage formula + add FAIL_TO_PASS test
@@ -56,7 +58,7 @@ def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
         "        self.assertEqual(apply_discount(200.0, 20.0), 160.0)\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=git_env, check=True)
     subprocess.run(
         [
             "git",
@@ -65,11 +67,12 @@ def _init_demo_git_repo(repo_dir: Path) -> tuple[str, str]:
             "Fix percentage discount calculation in apply_discount\n\nDetailed body: switch from flat subtraction to percentage multiplication.",
         ],
         cwd=repo_dir,
+        env=git_env,
         check=True,
         capture_output=True,
     )
     c2_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, env=git_env, check=True, capture_output=True, text=True
     ).stdout.strip()
     return c1_sha, c2_sha
 
@@ -150,16 +153,18 @@ class TestSandboxAndMiner(unittest.TestCase):
 
     def test_worktree_sandbox_resets_tracked_uv_lock_only(self):
         # Track uv.lock at HEAD and ensure capture_diff_stats reverts mutations to it
+        git_env = _clean_git_env()
         (self.repo_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "uv.lock"], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "add", "uv.lock"], cwd=self.repo_dir, env=git_env, check=True)
         subprocess.run(
             ["git", "commit", "-m", "Track uv.lock"],
             cwd=self.repo_dir,
+            env=git_env,
             check=True,
             capture_output=True,
         )
         head_sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=self.repo_dir, check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=self.repo_dir, env=git_env, check=True, capture_output=True, text=True
         ).stdout.strip()
 
         with WorktreeSandbox(self.repo_dir, head_sha) as sandbox:
@@ -241,17 +246,19 @@ class TestSandboxAndMiner(unittest.TestCase):
             "and line two continuing the summary.\n\n"
             "Second paragraph must not be included."
         )
-        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
-        subprocess.run(["git", "commit", "-m", long_body], cwd=self.repo_dir, check=True, capture_output=True)
+        git_env = _clean_git_env()
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-m", long_body], cwd=self.repo_dir, env=git_env, check=True, capture_output=True)
 
         # Commit with >240-char first paragraph
         (self.repo_dir / "src" / "mod_0.py").write_text("VAL = 99\n", encoding="utf-8")
         (self.repo_dir / "tests" / "test_mod_0.py").write_text("def test_0(): assert True\n", encoding="utf-8")
         long_para = "S" * 260
-        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, env=git_env, check=True)
         subprocess.run(
             ["git", "commit", "-m", f"Short subject\n\n{long_para}"],
             cwd=self.repo_dir,
+            env=git_env,
             check=True,
             capture_output=True,
         )
@@ -293,6 +300,16 @@ class TestSandboxAndMiner(unittest.TestCase):
         self.assertEqual(empty_meta["summary"], "TASK-009-abc")
         single_meta = _build_mined_meta(10, "TASK-010-def", "One-line fix", "One-line fix", ["a.py"], ["tests/test_a.py"])
         self.assertEqual(single_meta["summary"], "One-line fix")
+
+    def test_sandbox_and_miner_ignore_inherited_git_hook_env(self):
+        with patch.dict(os.environ, {"GIT_DIR": ".git", "GIT_INDEX_FILE": ".git/index"}, clear=False):
+            mined = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=self.tmp_dir / "hook_tasks", max_tasks=1)
+            self.assertEqual(len(mined), 1)
+            with WorktreeSandbox(self.repo_dir, mined[0].base_commit) as sandbox:
+                self.assertTrue(sandbox.worktree_path.exists())
+                stats = sandbox.capture_diff_stats()
+                self.assertEqual(stats["edited_files"], [])
+                self.assertTrue(sandbox.apply_patch(mined[0].test_patch_path))
 
 
 if __name__ == "__main__":

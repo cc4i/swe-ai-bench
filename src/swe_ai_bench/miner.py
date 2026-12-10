@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from swe_ai_bench.models import TaskSpec
+from swe_ai_bench.sandbox import _clean_git_env
 
 
 def _is_test_path(file_path: str) -> bool:
@@ -167,9 +168,11 @@ class GitTaskMiner:
 
     def mine_tasks(self, output_dir: Path, max_tasks: int = 10) -> list[TaskSpec]:
         output_dir.mkdir(parents=True, exist_ok=True)
+        git_env = _clean_git_env()
         log_out = subprocess.run(
             ["git", "log", "--no-merges", "--format=%H|%P|%s", "-n", "100"],
             cwd=self.repo_path,
+            env=git_env,
             check=True,
             capture_output=True,
             text=True,
@@ -192,6 +195,7 @@ class GitTaskMiner:
             changed_out = subprocess.run(
                 ["git", "diff", "--name-only", parent_sha, commit_sha],
                 cwd=self.repo_path,
+                env=git_env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -206,6 +210,7 @@ class GitTaskMiner:
             test_diff = subprocess.run(
                 ["git", "diff", parent_sha, commit_sha, "--", *test_files],
                 cwd=self.repo_path,
+                env=git_env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -213,6 +218,7 @@ class GitTaskMiner:
             src_diff = subprocess.run(
                 ["git", "diff", parent_sha, commit_sha, "--", *src_files],
                 cwd=self.repo_path,
+                env=git_env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -220,6 +226,7 @@ class GitTaskMiner:
             body_msg = subprocess.run(
                 ["git", "log", "-1", "--format=%B", commit_sha],
                 cwd=self.repo_path,
+                env=git_env,
                 capture_output=True,
                 text=True,
             ).stdout.strip() or subject

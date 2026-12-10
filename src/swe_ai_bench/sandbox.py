@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 from typing import Any
+
+_GIT_ENV_STRIP_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return a copy of os.environ stripped of inherited Git hook repo-override vars."""
+    env = os.environ.copy()
+    for key in _GIT_ENV_STRIP_KEYS:
+        env.pop(key, None)
+    return env
 
 
 class WorktreeSandbox:
@@ -42,6 +60,7 @@ class WorktreeSandbox:
                 self.base_commit,
             ],
             cwd=self.repo_path,
+            env=_clean_git_env(),
             check=True,
             capture_output=True,
             text=True,
@@ -51,6 +70,7 @@ class WorktreeSandbox:
 
     def capture_diff_stats(self) -> dict[str, Any]:
         """Measure lines added, lines deleted, raw diff, and edited files BEFORE test patches are applied."""
+        git_env = _clean_git_env()
         wt_venv = self.worktree_path / ".venv"
         had_venv_symlink = wt_venv.is_symlink()
         if had_venv_symlink:
@@ -60,6 +80,7 @@ class WorktreeSandbox:
             tracked_uv = subprocess.run(
                 ["git", "ls-files", "--error-unmatch", "uv.lock"],
                 cwd=self.worktree_path,
+                env=git_env,
                 capture_output=True,
                 text=True,
             )
@@ -67,6 +88,7 @@ class WorktreeSandbox:
                 subprocess.run(
                     ["git", "checkout", "HEAD", "--", "uv.lock"],
                     cwd=self.worktree_path,
+                    env=git_env,
                     capture_output=True,
                     text=True,
                 )
@@ -74,12 +96,14 @@ class WorktreeSandbox:
             subprocess.run(
                 ["git", "add", "-N", "."],
                 cwd=self.worktree_path,
+                env=git_env,
                 capture_output=True,
                 text=True,
             )
             numstat = subprocess.run(
                 ["git", "diff", "--numstat"],
                 cwd=self.worktree_path,
+                env=git_env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -87,6 +111,7 @@ class WorktreeSandbox:
             raw_diff = subprocess.run(
                 ["git", "diff"],
                 cwd=self.worktree_path,
+                env=git_env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -125,6 +150,7 @@ class WorktreeSandbox:
         patch_text = patch_path.read_text(encoding="utf-8")
         if not patch_text.strip():
             return True
+        git_env = _clean_git_env()
         # Reset any test files touched by patch_text so agent edits to test files never block ground-truth test_patch
         for line in patch_text.splitlines():
             if line.startswith("+++ b/"):
@@ -133,6 +159,7 @@ class WorktreeSandbox:
                 chk = subprocess.run(
                     ["git", "checkout", "HEAD", "--", rel_target],
                     cwd=self.worktree_path,
+                    env=git_env,
                     capture_output=True,
                     text=True,
                 )
@@ -141,6 +168,7 @@ class WorktreeSandbox:
         res = subprocess.run(
             ["git", "apply", "--whitespace=nowarn", str(patch_path.resolve())],
             cwd=self.worktree_path,
+            env=git_env,
             capture_output=True,
             text=True,
         )
@@ -162,6 +190,7 @@ class WorktreeSandbox:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self._restore_parent_venv_editable_pths()
         if self._parent_tmp is not None:
+            git_env = _clean_git_env()
             wt_venv = self.worktree_path / ".venv"
             if wt_venv.is_symlink():
                 wt_venv.unlink(missing_ok=True)
@@ -169,6 +198,7 @@ class WorktreeSandbox:
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", str(self.worktree_path)],
                     cwd=self.repo_path,
+                    env=git_env,
                     capture_output=True,
                     text=True,
                 )
@@ -177,6 +207,7 @@ class WorktreeSandbox:
             subprocess.run(
                 ["git", "worktree", "prune"],
                 cwd=self.repo_path,
+                env=git_env,
                 capture_output=True,
                 text=True,
             )
