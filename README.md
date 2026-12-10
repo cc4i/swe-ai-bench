@@ -6,7 +6,7 @@
 
 An automated, zero-dependency software engineering AI benchmark harness that evaluates coding agents on **any Git repository** using isolated `git worktree` sandboxes and the **Snapshot-Patch-Verify** workflow across two axes:
 
-1. **Model-vs-Model (Same Tool)**: Compare frontier models inside the same harness (e.g. `claude-opus-5-5` vs. `gemini-4-neon` in `antigravity`).
+1. **Model-vs-Model (Same Tool)**: Compare frontier models inside the same harness (e.g. `opus-5.5-high` vs. `gemini-4-neon-high` in `antigravity`).
 2. **Cross-Tool (Cross Harness)**: Compare `antigravity` (`agy`), `claude-code` (`claude`), and any custom CLI via `command_template` (e.g. Codex CLI).
 
 ---
@@ -36,8 +36,11 @@ flowchart LR
 ### Installation
 
 ```bash
-# Editable install (exposes the `swe-ai-bench` console script)
+# Editable install via pip (or inside an active virtualenv)
 pip install -e .
+
+# Or install into a local virtualenv with uv (recommended on macOS / PEP 668 systems)
+uv pip install -e .
 
 # Or run directly from the repository root without installing
 PYTHONPATH=src python3 -m swe_ai_bench --help
@@ -49,13 +52,13 @@ PYTHONPATH=src python3 -m swe_ai_bench --help
 # 1. Verify harness integrity and unit/integration tests
 make verify
 
-# 2. Mine reproducible tasks from a target Git repository (or use examples/tasks/)
+# 2. Mine reproducible tasks (including meta.json) from a target Git repository
 swe-ai-bench mine-tasks \
   --repo /path/to/target-repo \
   --output bench-tasks \
   --max-tasks 10
 
-# 3. Run the (Tool x Model x Task) benchmark matrix
+# 3. Run the (Tool x Model x Task) benchmark matrix (bench-tasks/ and bench-results/ are gitignored)
 swe-ai-bench run \
   --repo /path/to/target-repo \
   --tasks-dir bench-tasks \
@@ -69,6 +72,8 @@ swe-ai-bench report \
   --output-dir bench-results \
   --tasks-dir bench-tasks
 ```
+
+> **Quickstart tips**: If `swe-ai-bench` is not on your `PATH`, substitute `PYTHONPATH=src python3 -m swe_ai_bench` for `swe-ai-bench`. Run `agy models` to inspect valid `antigravity` (`agy`) model slugs and effort tiers (e.g. `opus-5.5-high`, `gemini-4-neon-high`). On polyglot monorepos or repositories with single-line commit subjects, curate mined `prompt.md` files and add per-task `test_cmd.txt` overrides as needed.
 
 ---
 
@@ -99,8 +104,8 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`) and gener
 
 | Metric | How Measured | Goal | Weight (`A1 / A2`) |
 | :--- | :--- | :---: | :---: |
-| `wall_clock_seconds` / `timed_out` | Wall-clock subprocess duration and `--timeout` flag | `↓ / false` | **20% / —** |
-| `prompt_tokens` / `completion_tokens` | JSON `usage` (`output` + `thinking_tokens`), regex, or `len // 4` fallback | `↓` | **10% / —** (total) |
+| `wall_clock_seconds` / `timed_out` | Wall-clock subprocess duration and `--timeout` flag (timed-out runs display visible `TIMEOUT` badges in `report.md` and `report.html`) | `↓ / false` | **20% / —** |
+| `prompt_tokens` / `completion_tokens` | JSON `usage` (`output` + `thinking_tokens`), transcript fallback on timeout, regex, or `len // 4` fallback | `↓` | **10% / —** (total) |
 | `estimated_cost_usd` & **CPRT** | `MODEL_PRICING_PER_1M` spend; `CPRT = total_cost / resolved` | `↓ $` | Lowest-CPRT badge |
 | `token_in_out_ratio` | `prompt_tokens / completion_tokens` | Balanced | Info |
 
@@ -155,9 +160,9 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`) and gener
 
 | Model Key | Input ($ / 1M tokens) | Output ($ / 1M tokens) | Alias / Prefix Notes |
 | :--- | :---: | :---: | :--- |
-| `claude-opus-5-5` | `$4.00` | `$20.00` | Also matches `claude-opus-5.5` and `claude-opus` |
-| `claude-sonnet-5-5` | `$2.00` | `$10.00` | Also matches `claude-sonnet-5.5` and `claude-sonnet` |
-| `claude-haiku-5-5` | `$0.10` | `$0.50` | Also matches `claude-haiku-5.5` and `claude-haiku` |
+| `claude-opus-5-5` | `$4.00` | `$20.00` | Also matches `claude-opus-5.5`, `claude-opus`, `opus-5-5`, and `opus-5.5` (e.g. `opus-5.5-high`) |
+| `claude-sonnet-5-5` | `$2.00` | `$10.00` | Also matches `claude-sonnet-5.5`, `claude-sonnet`, `sonnet-5-5`, and `sonnet-5.5` |
+| `claude-haiku-5-5` | `$0.10` | `$0.50` | Also matches `claude-haiku-5.5`, `claude-haiku`, `haiku-5-5`, and `haiku-5.5` |
 | `claude-opus-4-6` | `$5.00` | `$25.00` | Exact version key |
 | `claude-sonnet-4-6` | `$3.00` | `$15.00` | Exact version key |
 | `gemini-4-carbon` | `$4.00` | `$20.00` | Exact version key |
@@ -192,14 +197,14 @@ Each task is a subdirectory under `--tasks-dir` (see the synthetic 6-file exampl
 
 | Method | Best For | What It Creates |
 | :--- | :--- | :--- |
-| `swe-ai-bench mine-tasks` | Bootstrapping tasks from an existing Git history | Scans the last 100 non-merge commits that modify both source and test paths; writes `base_commit.txt`, `prompt.md`, `test_patch.diff`, and `ground_truth.diff` |
+| `swe-ai-bench mine-tasks` | Bootstrapping tasks from an existing Git history | Scans the last 100 non-merge commits that modify both source and test paths; writes `base_commit.txt`, `prompt.md`, `test_patch.diff`, `ground_truth.diff`, and `meta.json` |
 | `swe-ai-bench init-task` | Authoring curated or synthetic tasks by hand | Scaffolds `base_commit.txt`, `prompt.md`, empty `test_patch.diff`, and empty `ground_truth.diff` |
 
 ---
 
 ## How to Test Different Repositories & Language Stacks
 
-Pass a global `--test-cmd` to `swe-ai-bench run` or place a per-task override in `test_cmd.txt`. For Python repositories, `BenchmarkOrchestrator` automatically prepends `<worktree>/src` (if present) and `<worktree>` to `PYTHONPATH`.
+Pass a global `--test-cmd` to `swe-ai-bench run` or place a per-task override in `test_cmd.txt`. For Python repositories, `BenchmarkOrchestrator` automatically prepends `<worktree>/src` (if present) and `<worktree>` to `PYTHONPATH`, and when `<target-repo>/.venv` exists, preserves the `<worktree>/.venv` symlink across diff capture while prepending `<worktree>/.venv/bin` to `PATH` and setting `VIRTUAL_ENV` (so `--test-cmd "pytest -q"` and `<worktree>/.venv/bin/pytest` work without hardcoding workstation paths). For polyglot monorepos (e.g., separate `backend/` Python and `frontend/` TypeScript packages), set a per-task `test_cmd.txt` such as `pytest -c backend/pyproject.toml -o pythonpath=backend backend/tests/test_target.py -q`.
 
 | Language / Stack | Example `--test-cmd` / `test_cmd.txt` | How `parse_test_runner_output()` Scores Results |
 | :--- | :--- | :--- |
@@ -215,7 +220,7 @@ Pass a global `--test-cmd` to `swe-ai-bench run` or place a per-task override in
 
 ## How to Configure Models & Tool Harnesses
 
-Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see `examples/matrix.example.json`). If `--matrix` is omitted, `DEFAULT_MATRIX` runs `antigravity` (`claude-opus-5-5`, `gemini-4-neon`) and `claude-code` (`claude-opus-5-5`).
+Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see `examples/matrix.example.json`). Explicit `--matrix` paths are validated fail-fast before task loading or auto-mining (missing or schema-invalid files exit with code `2`). If `--matrix` is omitted, `DEFAULT_MATRIX` runs `antigravity` (`opus-5.5-high`, `gemini-4-neon-high`) and `claude-code` (`claude-opus-5-5`). Use `agy models` to list available `antigravity` model slugs and effort levels (`-low`, `-medium`, `-high`, `-xhigh`, `-max`).
 
 ### `matrix.json` Schema
 
@@ -230,7 +235,7 @@ Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see 
 
 | `tool` / Mode | Invoked Command (`shell=False`) | Environment Variables Set |
 | :--- | :--- | :--- |
-| `antigravity` / `agy` | `agy -p <prompt> --model <model> --dangerously-skip-permissions` | Inherits env + `entry.env` |
+| `antigravity` / `agy` | `agy -p <prompt> --model <model> --output-format json --dangerously-skip-permissions` | Inherits env + `entry.env` (auto-scans Antigravity CLI and IDE brain directories unless `ANTIGRAVITY_BRAIN_DIR` is set) |
 | `claude-code` / `claude` | `claude -p <prompt> --dangerously-skip-permissions` | `ANTHROPIC_MODEL=<model>`, `CLAUDE_MODEL=<model>` + `entry.env` |
 | `command_template` | `shlex.split(template.replace("{model}", model).replace("{prompt}", prompt))` | `BENCHMARK_MODEL=<model>`, `BENCHMARK_PROMPT=<prompt>` + `entry.env` |
 
@@ -238,8 +243,8 @@ Example `examples/matrix.example.json`:
 
 ```json
 [
-  { "tool": "antigravity", "model": "claude-opus-5-5" },
-  { "tool": "antigravity", "model": "gemini-4-neon" },
+  { "tool": "antigravity", "model": "opus-5.5-high" },
+  { "tool": "antigravity", "model": "gemini-4-neon-high" },
   { "tool": "claude-code", "model": "claude-opus-5-5" },
   { "tool": "codex", "model": "gpt-5.2", "command_template": "codex exec --model {model} {prompt}" }
 ]
@@ -251,11 +256,11 @@ Example `examples/matrix.example.json`:
 
 | Subcommand | Key Flags & Defaults | Purpose |
 | :--- | :--- | :--- |
-| `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`) | Mine tasks from commits modifying both source and test files |
+| `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`) | Mine tasks (`base_commit.txt`, `prompt.md`, diffs, `meta.json`) from commits modifying both source and test files |
 | `init-task` | `--tasks-dir <DIR>`, `--id <TASK_ID>` (req), `--base-commit <SHA>` (`HEAD`) | Scaffold an empty 4-file task directory for manual authoring |
-| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`300`) | Execute `(Tool x Model x Task)` matrix in detached worktrees and write reports |
-| `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt) | Regenerate `report.md` and `report.html`; `--tasks-dir` loads per-task `meta.json` |
-| `monitor` | `--brain-dir <DIR>` (defaults to `$ANTIGRAVITY_BRAIN_DIR`), `--limit <N>` (`5`), `--follow` / `--no-follow`, `--full` | Inspect or live-stream active conversation transcripts (`BENCHMARK_FULL_TRANSCRIPT=1` for full steps) |
+| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`300`) | Validate `--matrix` fail-fast, execute `(Tool x Model x Task)` matrix in detached worktrees, and write reports |
+| `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt) | Regenerate `report.md` and `report.html` (with timeout badges); `--tasks-dir` loads per-task `meta.json` |
+| `monitor` | `--brain-dir <DIR>` (defaults to `$ANTIGRAVITY_BRAIN_DIR`, or auto-scans Antigravity CLI and IDE brain dirs), `--limit <N>` (`5`), `--follow` / `--no-follow`, `--full` | Inspect or live-stream active conversation transcripts (`BENCHMARK_FULL_TRANSCRIPT=1` for full steps) |
 
 ---
 

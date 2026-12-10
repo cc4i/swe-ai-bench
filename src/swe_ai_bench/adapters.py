@@ -13,11 +13,12 @@ from typing import Any
 
 from swe_ai_bench.models import MatrixEntry
 
+DEFAULT_CLI_BRAIN_PARTS: tuple[str, str, str] = ("." + "gemini", "antigravity-cli", "brain")
 DEFAULT_BRAIN_PARTS: tuple[str, str, str] = ("." + "gemini", "antigravity", "brain")
 
 
 def resolve_brain_dir(brain_dir: Path | None = None) -> Path:
-    """Resolve the Antigravity brain directory from explicit path, env var, or home default."""
+    """Resolve the primary Antigravity brain directory from explicit path, env var, or default."""
     if brain_dir is not None:
         return brain_dir
     env_dir = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
@@ -26,22 +27,47 @@ def resolve_brain_dir(brain_dir: Path | None = None) -> Path:
     return Path.home().joinpath(*DEFAULT_BRAIN_PARTS)
 
 
+def resolve_brain_dirs(brain_dir: Path | None = None) -> list[Path]:
+    """Resolve Antigravity brain directories to scan (explicit > env var > CLI + IDE defaults)."""
+    if brain_dir is not None:
+        return [brain_dir]
+    env_dir = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    if env_dir:
+        return [Path(env_dir).expanduser()]
+    return [
+        Path.home().joinpath(*DEFAULT_CLI_BRAIN_PARTS),
+        Path.home().joinpath(*DEFAULT_BRAIN_PARTS),
+    ]
+
+
 def _summarize_tool_call(tc: dict[str, Any]) -> str:
     tname = tc.get("name", "unknown")
-    args = tc.get("args") or {}
+    args = tc.get("args") or tc.get("arguments") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
     if not isinstance(args, dict):
         return tname
-    detail = (
-        args.get("CommandLine")
-        or args.get("TargetFile")
-        or args.get("AbsolutePath")
-        or args.get("SearchPath")
-        or args.get("Query")
-        or args.get("toolAction")
-        or ""
-    )
+    detail = ""
+    for key in (
+        "CommandLine",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "Query",
+        "toolAction",
+    ):
+        val = args.get(key)
+        if val is not None:
+            cleaned = str(val).strip().strip('"').strip().replace("\n", " ")
+            if cleaned:
+                detail = cleaned
+                break
     if detail:
-        detail_str = str(detail).strip().replace("\n", " ")
+        detail_str = detail
         if "/" in detail_str and not detail_str.startswith("python") and " " not in detail_str:
             detail_str = Path(detail_str).name
         if len(detail_str) > 80:
@@ -60,6 +86,8 @@ def format_transcript_step_line(
     try:
         data = json.loads(line_s)
     except Exception:
+        return None
+    if not isinstance(data, dict):
         return None
     step_idx = data.get("step_index", "?")
     stype = data.get("type", "UNKNOWN")
@@ -102,17 +130,28 @@ def _resolve_transcript_file(conv_dir: Path) -> Path:
 def summarize_brain_conversations(
     brain_dir: Path | None = None, limit: int = 5
 ) -> list[dict[str, Any]]:
-    """Return a summary of the most recently active conversations in the Antigravity brain directory."""
-    target_dir = resolve_brain_dir(brain_dir)
-    if not target_dir.exists():
-        return []
+    """Return a summary of the most recently active conversations across resolved Antigravity brain directories."""
+    target_dirs = resolve_brain_dirs(brain_dir)
     candidates: list[tuple[float, Path, Path]] = []
-    for child in target_dir.iterdir():
-        if not child.is_dir():
+    seen_dirs: set[str] = set()
+    for target_dir in target_dirs:
+        if not target_dir.exists() or not target_dir.is_dir():
             continue
-        transcript = _resolve_transcript_file(child)
-        mtime = transcript.stat().st_mtime if transcript.exists() else child.stat().st_mtime
-        candidates.append((mtime, child, transcript))
+        for child in target_dir.iterdir():
+            if not child.is_dir():
+                continue
+            resolved_key = str(child.resolve())
+            if resolved_key in seen_dirs:
+                continue
+            seen_dirs.add(resolved_key)
+            transcript = _resolve_transcript_file(child)
+            if not transcript.exists():
+                continue
+            try:
+                mtime = transcript.stat().st_mtime
+            except OSError:
+                continue
+            candidates.append((mtime, child, transcript))
     candidates.sort(key=lambda item: item[0], reverse=True)
 
     summaries: list[dict[str, Any]] = []
@@ -125,27 +164,39 @@ def summarize_brain_conversations(
         last_tools: list[str] = []
         last_thinking = ""
         last_output = ""
-        if transcript.exists():
-            try:
-                lines = [ln for ln in transcript.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-                total_steps = len(lines)
-                if lines:
-                    last_obj = json.loads(lines[-1])
-                    last_step_index = last_obj.get("step_index")
-                    last_type = last_obj.get("type", "UNKNOWN")
-                    last_status = last_obj.get("status", "UNKNOWN")
-                    last_thinking = " ".join(str(last_obj.get("thinking") or "").split())[:160]
-                    last_output = " ".join(str(last_obj.get("content") or "").split())[:160]
-                    last_tools = [
-                        _summarize_tool_call(tc)
-                        for tc in (last_obj.get("tool_calls") or [])
-                        if isinstance(tc, dict) and tc.get("name")
-                    ]
-            except Exception:
-                pass
+        try:
+            lines = [
+                ln
+                for ln in transcript.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip()
+            ]
+            total_steps = len(lines)
+            last_obj: dict[str, Any] | None = None
+            for raw_ln in reversed(lines):
+                try:
+                    parsed = json.loads(raw_ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    last_obj = parsed
+                    break
+            if last_obj is not None:
+                last_step_index = last_obj.get("step_index")
+                last_type = last_obj.get("type", "UNKNOWN")
+                last_status = last_obj.get("status", "UNKNOWN")
+                last_thinking = " ".join(str(last_obj.get("thinking") or "").split())[:160]
+                last_output = " ".join(str(last_obj.get("content") or "").split())[:160]
+                last_tools = [
+                    _summarize_tool_call(tc)
+                    for tc in (last_obj.get("tool_calls") or [])
+                    if isinstance(tc, dict) and tc.get("name")
+                ]
+        except Exception:
+            pass
         summaries.append(
             {
                 "conversation_id": conv_id,
+                "conv_dir": str(conv_dir.resolve()),
                 "total_steps": total_steps,
                 "last_step_index": last_step_index,
                 "last_type": last_type,
@@ -162,6 +213,8 @@ def summarize_brain_conversations(
 
 class BaseToolAdapter:
     """Base adapter interface for autonomous CLI agent harnesses."""
+
+    uses_antigravity_brain: bool = False
 
     def build_command_and_env(
         self, prompt: str, model: str, extra_env: dict[str, str] | None = None
@@ -182,19 +235,27 @@ class BaseToolAdapter:
         cmd, env = self.build_command_and_env(prompt=prompt, model=model, extra_env=extra_env)
         start = time.monotonic()
         wall_start = time.time()
-        target_brain = resolve_brain_dir(brain_dir)
+        brain_dirs = (
+            resolve_brain_dirs(brain_dir)
+            if (brain_dir is not None or self.uses_antigravity_brain)
+            else []
+        )
         seen_counts: dict[str, int] = {}
         pre_existing_convs: set[str] = set()
-        if target_brain.exists():
-            for child in target_brain.iterdir():
-                if child.is_dir():
-                    pre_existing_convs.add(child.name)
+        for bdir in brain_dirs:
+            if not bdir.exists() or not bdir.is_dir():
+                continue
+            for child in bdir.iterdir():
+                if not child.is_dir():
+                    continue
+                conv_key = str(child.resolve())
+                pre_existing_convs.add(conv_key)
                 tpath = _resolve_transcript_file(child)
                 if tpath.exists():
                     try:
-                        seen_counts[child.name] = len(tpath.read_bytes().splitlines())
+                        seen_counts[conv_key] = len(tpath.read_bytes().splitlines())
                     except Exception:
-                        seen_counts[child.name] = 0
+                        seen_counts[conv_key] = 0
 
         try:
             proc = subprocess.Popen(
@@ -213,6 +274,7 @@ class BaseToolAdapter:
                 "tool_exit_code": 127,
                 "stdout": "",
                 "stderr": f"CLI executable not found: {exc}",
+                "transcript_path": None,
             }
 
         stdout_chunks: list[str] = []
@@ -247,39 +309,47 @@ class BaseToolAdapter:
             if elapsed >= timeout_seconds:
                 timed_out = True
                 proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
                 break
 
-            if stream_progress and target_brain.exists():
-                for child in target_brain.iterdir():
-                    if not child.is_dir():
+            if stream_progress:
+                for bdir in brain_dirs:
+                    if not bdir.exists() or not bdir.is_dir():
                         continue
-                    if brain_dir is None and child.name in pre_existing_convs:
-                        continue
-                    tpath = _resolve_transcript_file(child)
-                    if not tpath.exists():
-                        continue
-                    try:
-                        if tpath.stat().st_mtime < wall_start - 1.0:
+                    for child in bdir.iterdir():
+                        if not child.is_dir():
                             continue
-                        lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
-                        prev_idx = seen_counts.get(child.name, 0)
-                        if len(lines) > prev_idx:
-                            active_conv_steps = len(lines)
-                            for new_ln in lines[prev_idx:]:
-                                formatted = format_transcript_step_line(
-                                    new_ln,
-                                    conv_id=child.name,
-                                    elapsed=elapsed,
-                                    max_text_len=step_max_len,
-                                )
-                                if formatted:
-                                    print(formatted, flush=True)
-                                    if step_callback is not None:
-                                        step_callback(formatted, elapsed, active_conv_steps)
-                            seen_counts[child.name] = len(lines)
-                            last_heartbeat = time.monotonic()
-                    except Exception:
-                        pass
+                        conv_key = str(child.resolve())
+                        if brain_dir is None and conv_key in pre_existing_convs:
+                            continue
+                        tpath = _resolve_transcript_file(child)
+                        if not tpath.exists():
+                            continue
+                        try:
+                            if tpath.stat().st_mtime < wall_start - 1.0:
+                                continue
+                            lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                            prev_idx = seen_counts.get(conv_key, 0)
+                            if len(lines) > prev_idx:
+                                active_conv_steps = len(lines)
+                                for new_ln in lines[prev_idx:]:
+                                    formatted = format_transcript_step_line(
+                                        new_ln,
+                                        conv_id=child.name,
+                                        elapsed=elapsed,
+                                        max_text_len=step_max_len,
+                                    )
+                                    if formatted:
+                                        print(formatted, flush=True)
+                                        if step_callback is not None:
+                                            step_callback(formatted, elapsed, active_conv_steps)
+                                seen_counts[conv_key] = len(lines)
+                                last_heartbeat = time.monotonic()
+                        except Exception:
+                            pass
 
                 if step_callback is not None and (elapsed - last_tick >= 1.0):
                     step_callback(None, elapsed, active_conv_steps)
@@ -294,6 +364,30 @@ class BaseToolAdapter:
 
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+
+        # Post-exit final brain scan (runs regardless of stream_progress) to capture active transcript
+        active_transcript_path: Path | None = None
+        best_mtime = -1.0
+        for bdir in brain_dirs:
+            if not bdir.exists() or not bdir.is_dir():
+                continue
+            for child in bdir.iterdir():
+                if not child.is_dir():
+                    continue
+                conv_key = str(child.resolve())
+                if brain_dir is None and conv_key in pre_existing_convs:
+                    continue
+                tpath = _resolve_transcript_file(child)
+                if not tpath.exists():
+                    continue
+                try:
+                    mtime = tpath.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= wall_start - 1.0 and mtime > best_mtime:
+                    best_mtime = mtime
+                    active_transcript_path = tpath
+
         wall_clock = round(time.monotonic() - start, 2)
         return {
             "wall_clock_seconds": wall_clock,
@@ -301,11 +395,14 @@ class BaseToolAdapter:
             "tool_exit_code": -1 if timed_out else (proc.returncode if proc.returncode is not None else 0),
             "stdout": "".join(stdout_chunks),
             "stderr": "".join(stderr_chunks),
+            "transcript_path": str(active_transcript_path) if active_transcript_path else None,
         }
 
 
 class AntigravityAdapter(BaseToolAdapter):
     """Headless CLI adapter for Google Antigravity (`agy`)."""
+
+    uses_antigravity_brain: bool = True
 
     def build_command_and_env(
         self, prompt: str, model: str, extra_env: dict[str, str] | None = None
@@ -319,6 +416,8 @@ class AntigravityAdapter(BaseToolAdapter):
             prompt,
             "--model",
             model,
+            "--output-format",
+            "json",
             "--dangerously-skip-permissions",
         ]
         return cmd, env

@@ -1,7 +1,9 @@
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,7 +14,7 @@ from swe_ai_bench.adapters import (
     CommandTemplateAdapter,
     create_adapter,
 )
-from swe_ai_bench.cli import DEFAULT_MATRIX, build_parser, main as cli_main
+from swe_ai_bench.cli import DEFAULT_MATRIX, _load_matrix_file, _run_monitor, build_parser, main as cli_main
 from swe_ai_bench.miner import GitTaskMiner
 from swe_ai_bench.models import (
     BenchmarkRunRecord,
@@ -40,10 +42,19 @@ class TestRunnerAndReport(unittest.TestCase):
 
     def test_adapter_command_construction(self):
         agy = AntigravityAdapter()
-        cmd, env = agy.build_command_and_env(prompt="Fix bug", model="gemini-4-neon")
+        cmd, env = agy.build_command_and_env(prompt="Fix bug", model="opus-5.5-high")
         self.assertEqual(
             cmd,
-            ["agy", "-p", "Fix bug", "--model", "gemini-4-neon", "--dangerously-skip-permissions"],
+            [
+                "agy",
+                "-p",
+                "Fix bug",
+                "--model",
+                "opus-5.5-high",
+                "--output-format",
+                "json",
+                "--dangerously-skip-permissions",
+            ],
         )
 
         claude = ClaudeCodeAdapter()
@@ -198,21 +209,134 @@ class TestRunnerAndReport(unittest.TestCase):
         self.assertEqual(
             DEFAULT_MATRIX,
             [
-                MatrixEntry(tool="antigravity", model="claude-opus-5-5"),
-                MatrixEntry(tool="antigravity", model="gemini-4-neon"),
+                MatrixEntry(tool="antigravity", model="opus-5.5-high"),
+                MatrixEntry(tool="antigravity", model="gemini-4-neon-high"),
                 MatrixEntry(tool="claude-code", model="claude-opus-5-5"),
+            ],
+        )
+        example_matrix = _load_matrix_file(Path("examples/matrix.example.json"))
+        self.assertEqual(
+            [(e.tool, e.model) for e in example_matrix],
+            [
+                ("antigravity", "opus-5.5-high"),
+                ("antigravity", "gemini-4-neon-high"),
+                ("claude-code", "claude-opus-5-5"),
+                ("codex", "gpt-5.2"),
             ],
         )
         parser = build_parser()
         help_text = parser.format_help()
         self.assertIn("swe-ai-bench", help_text)
-        # Check monitor --brain-dir help
+        # Check monitor --brain-dir help (Rule 8 compliant)
         mon_actions = [a for a in parser._subparsers._group_actions[0].choices["monitor"]._actions if a.dest == "brain_dir"]
         self.assertEqual(len(mon_actions), 1)
         self.assertEqual(
             mon_actions[0].help,
-            "Path to Antigravity brain directory (defaults to $ANTIGRAVITY_BRAIN_DIR or standard Antigravity brain directory)",
+            "Path to Antigravity brain directory (defaults to $ANTIGRAVITY_BRAIN_DIR, or auto-scans Antigravity CLI and IDE brain directories)",
         )
+
+    def test_cli_run_matrix_validation_fails_fast_before_mining(self):
+        empty_tasks = self.tmp_dir / "empty_tasks"
+        out_dir = self.tmp_dir / "out"
+        missing_matrix = self.tmp_dir / "does-not-exist.json"
+
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            rc = cli_main(
+                [
+                    "run",
+                    "--repo",
+                    str(self.repo_dir),
+                    "--tasks-dir",
+                    str(empty_tasks),
+                    "--output-dir",
+                    str(out_dir),
+                    "--matrix",
+                    str(missing_matrix),
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("does-not-exist.json", err_buf.getvalue())
+        self.assertFalse(empty_tasks.exists())
+
+        invalid_payloads = [
+            "{not valid json",
+            json.dumps({"tool": "agy", "model": "opus-5.5-high"}),
+            json.dumps([]),
+            json.dumps([{"tool": "agy", "model": "opus-5.5-high", "extra": True}]),
+            json.dumps([{"tool": "   ", "model": "opus-5.5-high"}]),
+            json.dumps([{"tool": "agy", "model": "   "}]),
+            json.dumps([{"tool": "agy", "model": "opus-5.5-high", "command_template": "  "}]),
+            json.dumps([{"tool": "agy", "model": "opus-5.5-high", "env": None}]),
+            json.dumps([{"tool": "agy", "model": "opus-5.5-high", "env": {"KEY": 123}}]),
+        ]
+        for idx, payload in enumerate(invalid_payloads):
+            bad_path = self.tmp_dir / f"bad_matrix_{idx}.json"
+            bad_path.write_text(payload, encoding="utf-8")
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                rc_bad = cli_main(
+                    [
+                        "run",
+                        "--repo",
+                        str(self.repo_dir),
+                        "--tasks-dir",
+                        str(empty_tasks),
+                        "--output-dir",
+                        str(out_dir),
+                        "--matrix",
+                        str(bad_path),
+                    ]
+                )
+            self.assertEqual(rc_bad, 2, f"Expected exit 2 for payload #{idx}: {payload}")
+            self.assertTrue(err_buf.getvalue().strip())
+            self.assertFalse(empty_tasks.exists())
+
+    def test_cli_monitor_multi_dir_and_follow_seeds_beyond_limit(self):
+        cli_brain = self.tmp_dir / "cli_brain"
+        ide_brain = self.tmp_dir / "ide_brain"
+        (ide_brain / "tempmediaStorage").mkdir(parents=True)
+
+        for idx, (root, name, mtime) in enumerate(
+            [
+                (cli_brain, "conv-newest", 3000.0),
+                (ide_brain, "conv-older-1", 2000.0),
+                (ide_brain, "conv-older-2", 1000.0),
+            ],
+            start=1,
+        ):
+            logs = root / name / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            tfile = logs / "transcript.jsonl"
+            tfile.write_text(
+                json.dumps({"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "content": f"msg-{name}"})
+                + "\n\n",
+                encoding="utf-8",
+            )
+            os.utime(tfile, (mtime, mtime))
+
+        out_snap = io.StringIO()
+        with patch("swe_ai_bench.adapters.resolve_brain_dirs", return_value=[cli_brain, ide_brain]), patch(
+            "sys.stdout", out_snap
+        ):
+            rc = _run_monitor(brain_dir=None, limit=1, follow=False)
+        self.assertEqual(rc, 0)
+        snap_text = out_snap.getvalue()
+        self.assertIn(str(cli_brain), snap_text)
+        self.assertIn(str(ide_brain), snap_text)
+        self.assertIn("conv-newest", snap_text)
+        self.assertNotIn("tempmediaStorage", snap_text)
+
+        # Follow mode with limit=1 must seed seen_counts for conv-older-1 and conv-older-2 too (no replay!)
+        out_follow = io.StringIO()
+        with patch("swe_ai_bench.adapters.resolve_brain_dirs", return_value=[cli_brain, ide_brain]), patch(
+            "time.sleep", side_effect=KeyboardInterrupt
+        ), patch("sys.stdout", out_follow):
+            rc_follow = _run_monitor(brain_dir=None, limit=1, follow=True)
+        self.assertEqual(rc_follow, 0)
+        follow_text = out_follow.getvalue()
+        self.assertNotIn("msg-conv-older-1", follow_text)
+        self.assertNotIn("msg-conv-older-2", follow_text)
 
     def test_load_task_catalog_valid_partial_malformed_and_missing(self):
         self.assertEqual(DEFAULT_TASK_CATALOG, {})
@@ -263,6 +387,8 @@ class TestRunnerAndReport(unittest.TestCase):
         churn: float,
         tokens_in: int = 1000,
         tokens_out: int = 200,
+        timed_out: bool = False,
+        regression_delta: int = 0,
     ) -> BenchmarkRunRecord:
         return BenchmarkRunRecord(
             benchmark_run_id=f"{tool}-{model}-{task}",
@@ -278,7 +404,7 @@ class TestRunnerAndReport(unittest.TestCase):
                 pass_at_1=passed,
                 tests_passed=1 if passed else 0,
                 tests_failed=0 if passed else 1,
-                regression_delta=0,
+                regression_delta=regression_delta,
                 verification_exit_code=0 if passed else 1,
             ),
             efficiency=EfficiencyMetrics(
@@ -294,7 +420,7 @@ class TestRunnerAndReport(unittest.TestCase):
                 completion_tokens=tokens_out,
                 token_in_out_ratio=5.0,
                 wall_clock_seconds=latency,
-                timed_out=False,
+                timed_out=timed_out,
                 estimated_cost_usd=cost,
             ),
             hygiene=HygieneMetrics(
@@ -391,6 +517,165 @@ class TestRunnerAndReport(unittest.TestCase):
             )
         self.assertEqual(code2, 0)
         self.assertEqual(out2.strip(), str(wt_no_src))
+
+    def test_runner_venv_path_virtual_env_and_telemetry_forwarding(self):
+        orchestrator = BenchmarkOrchestrator(
+            repo_path=self.repo_dir,
+            tasks=[],
+            matrix=[],
+            output_dir=self.tmp_dir / "out",
+        )
+        wt = self.tmp_dir / "wt_with_venv"
+        venv_bin = wt / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+
+        # Populated PATH
+        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "VIRTUAL_ENV": "/other/venv"}, clear=False):
+            rc, out = orchestrator._run_command_in_worktree(
+                wt,
+                [sys.executable, "-c", "import os; print(os.environ['PATH']); print(os.environ['VIRTUAL_ENV'])"],
+            )
+        self.assertEqual(rc, 0)
+        lines = out.strip().splitlines()
+        self.assertEqual(lines[0], f"{venv_bin}{os.pathsep}/usr/bin:/bin")
+        self.assertEqual(lines[1], str(wt / ".venv"))
+
+        # Empty PATH must not gain trailing os.pathsep
+        with patch.dict(os.environ, {"PATH": ""}, clear=False):
+            rc_empty, out_empty = orchestrator._run_command_in_worktree(
+                wt,
+                [sys.executable, "-c", "import os; print(repr(os.environ['PATH']))"],
+            )
+        self.assertEqual(rc_empty, 0)
+        self.assertEqual(out_empty.strip(), repr(str(venv_bin)))
+
+        # Worktree WITHOUT .venv/bin must leave PATH and VIRTUAL_ENV untouched
+        wt_no_venv = self.tmp_dir / "wt_without_venv"
+        wt_no_venv.mkdir(parents=True)
+        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "VIRTUAL_ENV": "/existing/venv"}, clear=False):
+            rc_novenv, out_novenv = orchestrator._run_command_in_worktree(
+                wt_no_venv,
+                [sys.executable, "-c", "import os; print(os.environ['PATH']); print(os.environ['VIRTUAL_ENV'])"],
+            )
+        self.assertEqual(rc_novenv, 0)
+        novenv_lines = out_novenv.strip().splitlines()
+        self.assertEqual(novenv_lines[0], "/usr/bin:/bin")
+        self.assertEqual(novenv_lines[1], "/existing/venv")
+
+        # Verify evaluate_single_run forwards transcript_path and worktree_path to parse_agent_telemetry
+        tasks = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=self.tmp_dir / "fwd_tasks", max_tasks=1)
+        captured_kwargs: dict[str, object] = {}
+
+        def _spy_parse(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {
+                "total_turns": 1,
+                "patch_application_failures": 0,
+                "files_inspected": 1,
+                "files_edited": 0,
+                "file_relevance_precision": 1.0,
+                "error_self_correction_ratio": 1.0,
+                "prompt_tokens": 250,
+                "completion_tokens": 80,
+                "token_in_out_ratio": 3.12,
+                "estimated_cost_usd": 0.001,
+            }
+
+        entry = MatrixEntry(
+            tool="custom",
+            model="opus-5.5-high",
+            command_template='python3 -c "print(\'ok\')"',
+        )
+        with patch("swe_ai_bench.runner.parse_agent_telemetry", side_effect=_spy_parse):
+            orchestrator.evaluate_single_run(task=tasks[0], entry=entry)
+        self.assertIn("transcript_path", captured_kwargs)
+        self.assertIn("worktree_path", captured_kwargs)
+        self.assertIsInstance(captured_kwargs["worktree_path"], Path)
+
+    def test_report_timeout_badges_dynamic_regressions_and_markdown_pipe_escaping(self):
+        records = [
+            # Winner A1 + A2 + Lowest CPRT, timed_out=True, 2 regressions
+            self._make_record(
+                "TASK-001-pipe",
+                "agy",
+                "gemini-4-neon-high",
+                True,
+                latency=300.1,
+                cost=0.10,
+                churn=1.0,
+                timed_out=True,
+                regression_delta=2,
+            ),
+            # Timed-out Contender (100% pass, 1 regression, neither A1/A2/Lowest CPRT)
+            self._make_record(
+                "TASK-001-pipe",
+                "agy",
+                "opus-5.5-high",
+                True,
+                latency=300.2,
+                cost=0.50,
+                churn=2.5,
+                timed_out=True,
+                regression_delta=1,
+            ),
+            # Non-timed-out run (must NOT get timeout badge)
+            self._make_record(
+                "TASK-001-pipe",
+                "claude-code",
+                "claude-opus-5-5",
+                False,
+                latency=20.0,
+                cost=0.40,
+                churn=3.0,
+                timed_out=False,
+                regression_delta=0,
+            ),
+        ]
+        task_catalog = {
+            "TASK-001-pipe": {
+                "short_id": "TASK-001",
+                "title": "Fix A | B pricing",
+                "difficulty": "Standard",
+                "summary": "Handles X | Y cases",
+                "criteria": "Pass tests a | b",
+                "files": "src/a.py | src/b.py",
+            }
+        }
+        out_dir = self.tmp_dir / "timeout_rep"
+        paths = generate_reports(records, out_dir, task_catalog=task_catalog)
+        md_text = paths["markdown"].read_text(encoding="utf-8")
+        html_text = paths["html"].read_text(encoding="utf-8")
+
+        # Markdown checks
+        self.assertEqual(md_text.count("**PASS** (⏱️ TIMEOUT)"), 2)
+        self.assertNotIn("**FAIL** (⏱️ TIMEOUT)", md_text)
+        # Appears in both ## 0 Angle 1 Scorecard and ## 1 Executive Leaderboard
+        self.assertEqual(md_text.count("300.1s (1 ⏱️)"), 2)
+        self.assertEqual(md_text.count("300.2s (1 ⏱️)"), 2)
+        self.assertNotIn("20.0s (0 ⏱️)", md_text)
+        # Non-#1 100%-pass model with 1 regression must NOT say "zero regressions"
+        self.assertIn("1 regression", md_text)
+        self.assertIn("2 regressions (tightest Git diffs)", md_text)
+        self.assertNotIn("100% resolved + zero regressions", md_text)
+        # Markdown pipe escaping in ## 2 Task Catalog (title, summary, files, criteria) and ## 5 <abbr title>
+        self.assertIn(r"Fix A \| B pricing", md_text)
+        self.assertIn(r"Handles X \| Y cases", md_text)
+        self.assertIn(r"src/a.py \| src/b.py", md_text)
+        self.assertIn(r"Pass tests a \| b", md_text)
+        self.assertIn("Fix A &#124; B pricing", md_text)
+
+        # HTML checks
+        self.assertEqual(html_text.count("<span class='status timeout'>⏱️ TIMEOUT</span>"), 2)
+        self.assertEqual(html_text.count('<span class="timeout-pill">⏱️ 1/1 Timed Out</span>'), 2)
+        # Per-task latency chart clock marker
+        self.assertIn("<strong>300.1s ⏱️</strong>", html_text)
+        # Contender badge must NOT be suppressed by timeout pill
+        self.assertIn("⚖️ Contender", html_text)
+        # HTML Leaderboard latency includes timeout count
+        self.assertIn("300.1s (1 ⏱️)", html_text)
+        # Dynamic Angle 2 hero callout regression count (not hardcoded 0 regressions)
+        self.assertIn("<strong>2 regressions</strong>", html_text)
+        self.assertNotIn("<strong>0 regressions</strong>", html_text)
 
 
 if __name__ == "__main__":

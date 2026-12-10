@@ -19,6 +19,15 @@ class WorktreeSandbox:
         self._parent_tmp: Path | None = None
         self.worktree_path: Path = Path()
 
+    def _ensure_venv_symlink(self) -> None:
+        parent_venv = self.repo_path / ".venv"
+        wt_venv = self.worktree_path / ".venv"
+        if parent_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
+            try:
+                wt_venv.symlink_to(parent_venv, target_is_directory=True)
+            except OSError:
+                pass
+
     def __enter__(self) -> WorktreeSandbox:
         self._parent_tmp = Path(tempfile.mkdtemp(prefix=self.prefix))
         self.worktree_path = self._parent_tmp / "workspace"
@@ -37,55 +46,54 @@ class WorktreeSandbox:
             capture_output=True,
             text=True,
         )
-        parent_venv = self.repo_path / ".venv"
-        wt_venv = self.worktree_path / ".venv"
-        if parent_venv.exists() and not wt_venv.exists():
-            try:
-                wt_venv.symlink_to(parent_venv, target_is_directory=True)
-            except OSError:
-                pass
+        self._ensure_venv_symlink()
         return self
 
     def capture_diff_stats(self) -> dict[str, Any]:
         """Measure lines added, lines deleted, raw diff, and edited files BEFORE test patches are applied."""
         wt_venv = self.worktree_path / ".venv"
-        if wt_venv.is_symlink():
+        had_venv_symlink = wt_venv.is_symlink()
+        if had_venv_symlink:
             wt_venv.unlink(missing_ok=True)
-        # Revert any incidental uv.lock sync mutations if uv.lock is tracked at HEAD
-        tracked_uv = subprocess.run(
-            ["git", "ls-files", "--error-unmatch", "uv.lock"],
-            cwd=self.worktree_path,
-            capture_output=True,
-            text=True,
-        )
-        if tracked_uv.returncode == 0:
-            subprocess.run(
-                ["git", "checkout", "HEAD", "--", "uv.lock"],
+        try:
+            # Revert any incidental uv.lock sync mutations if uv.lock is tracked at HEAD
+            tracked_uv = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "uv.lock"],
                 cwd=self.worktree_path,
                 capture_output=True,
                 text=True,
             )
-        # Stage untracked non-ignored files with intent-to-add so git diff counts new files created by agent
-        subprocess.run(
-            ["git", "add", "-N", "."],
-            cwd=self.worktree_path,
-            capture_output=True,
-            text=True,
-        )
-        numstat = subprocess.run(
-            ["git", "diff", "--numstat"],
-            cwd=self.worktree_path,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        raw_diff = subprocess.run(
-            ["git", "diff"],
-            cwd=self.worktree_path,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
+            if tracked_uv.returncode == 0:
+                subprocess.run(
+                    ["git", "checkout", "HEAD", "--", "uv.lock"],
+                    cwd=self.worktree_path,
+                    capture_output=True,
+                    text=True,
+                )
+            # Stage untracked non-ignored files with intent-to-add so git diff counts new files created by agent
+            subprocess.run(
+                ["git", "add", "-N", "."],
+                cwd=self.worktree_path,
+                capture_output=True,
+                text=True,
+            )
+            numstat = subprocess.run(
+                ["git", "diff", "--numstat"],
+                cwd=self.worktree_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            raw_diff = subprocess.run(
+                ["git", "diff"],
+                cwd=self.worktree_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        finally:
+            if had_venv_symlink:
+                self._ensure_venv_symlink()
 
         lines_added = 0
         lines_deleted = 0
@@ -140,7 +148,7 @@ class WorktreeSandbox:
 
     def _restore_parent_venv_editable_pths(self) -> None:
         parent_venv = self.repo_path / ".venv"
-        if not parent_venv.exists():
+        if not parent_venv.exists() or self._parent_tmp is None:
             return
         for pth in parent_venv.glob("lib/python*/site-packages/_editable_impl_*.pth"):
             try:
@@ -153,18 +161,22 @@ class WorktreeSandbox:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self._restore_parent_venv_editable_pths()
-        if self.worktree_path and self.worktree_path.exists():
+        if self._parent_tmp is not None:
+            wt_venv = self.worktree_path / ".venv"
+            if wt_venv.is_symlink():
+                wt_venv.unlink(missing_ok=True)
+            if self.worktree_path and self.worktree_path.exists():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(self.worktree_path)],
+                    cwd=self.repo_path,
+                    capture_output=True,
+                    text=True,
+                )
+            if self._parent_tmp.exists():
+                shutil.rmtree(self._parent_tmp, ignore_errors=True)
             subprocess.run(
-                ["git", "worktree", "remove", "--force", str(self.worktree_path)],
+                ["git", "worktree", "prune"],
                 cwd=self.repo_path,
                 capture_output=True,
                 text=True,
             )
-        if self._parent_tmp and self._parent_tmp.exists():
-            shutil.rmtree(self._parent_tmp, ignore_errors=True)
-        subprocess.run(
-            ["git", "worktree", "prune"],
-            cwd=self.repo_path,
-            capture_output=True,
-            text=True,
-        )
