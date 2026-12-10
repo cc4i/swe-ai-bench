@@ -1,7 +1,8 @@
 ---
 slug: quickstart-antigravity-reliability
 kind: plan
-status: in-progress
+status: shipped
+shipped: a3890de
 approved_by: @cc4i
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-quickstart-antigravity-reliability-design.md
@@ -153,7 +154,7 @@ Audited across `src/swe_ai_bench/` and `tests/` prior to planning:
 - [x] **Step 4.3 (Final Gate)**: Run full verification gates after all edits and Quickstart verification: `make verify`, `make eval`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, `python3 .sdlc/scripts/agent_surfaces.py check`, and `python3 .sdlc/scripts/check_agents_md.py`.
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 
