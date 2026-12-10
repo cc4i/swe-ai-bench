@@ -31,4 +31,4 @@ No design spec (`parent: none`).
 |---|---|---|---|
 | [2026-12-10-quickstart-antigravity-reliability-intent.md](intent/2026-12-10-quickstart-antigravity-reliability-intent.md) | intent | accepted | - |
 | [2026-12-10-quickstart-antigravity-reliability-design.md](specs/2026-12-10-quickstart-antigravity-reliability-design.md) | spec | approved | - |
-| [2026-12-10-quickstart-antigravity-reliability-plan.md](plans/2026-12-10-quickstart-antigravity-reliability-plan.md) | plan | in-progress | - |
+| [2026-12-10-quickstart-antigravity-reliability-plan.md](plans/2026-12-10-quickstart-antigravity-reliability-plan.md) | plan | shipped | 5402334 |
