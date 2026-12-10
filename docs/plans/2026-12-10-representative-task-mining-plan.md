@@ -1,7 +1,8 @@
 ---
 slug: representative-task-mining
 kind: plan
-status: in-progress
+status: shipped
+shipped: 8f7c0f1
 approved_by: @cc4i
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-representative-task-mining-design.md
@@ -146,7 +147,7 @@ Verified via repository-wide `git grep` across `src/swe_ai_bench/` and `tests/`:
 - [x] **Step 4.3 (Python 3.14+ Bump, Docs & Final Gate)**: Update `pyproject.toml` (`requires-python = ">=3.14"`, `[tool.ruff] target-version = "py314"`, `[tool.mypy] python_version = "3.14"`), `README.md` (Python `3.14+` badge/requirements plus upgraded `mine-tasks` documentation, zero Rule 8 tokens, zero broken inline backtick paths), and `docs/FEATURE-MAP.md`; add a unit check in `tests/test_runner_and_report.py` verifying `pyproject.toml` declares `>=3.14`/`py314`/`3.14`; regenerate `docs/INDEX.md`; and run all proof commands (`make verify`, `make eval`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, `python3 .sdlc/scripts/agent_surfaces.py check`, `python3 .sdlc/scripts/check_agents_md.py` verifying `Python 3.14 consistent`).
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 
