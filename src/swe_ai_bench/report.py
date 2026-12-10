@@ -968,6 +968,7 @@ def _build_html_report(
     .diff-easy {{ background: rgba(34, 197, 94, 0.2); color: #4ade80; }}
     .diff-medium {{ background: rgba(245, 158, 11, 0.2); color: #fbbf24; }}
     .diff-hard {{ background: rgba(239, 68, 68, 0.2); color: #f87171; }}
+    .diff-standard {{ background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }}
     .tt-title {{ font-weight: 700; color: #f8fafc; font-size: 13px; margin-bottom: 5px; }}
     .tt-summary {{ color: #cbd5e1; font-size: 12px; margin-bottom: 8px; line-height: 1.45; }}
     .tt-meta {{ color: var(--muted); font-size: 11px; margin-top: 3px; }}

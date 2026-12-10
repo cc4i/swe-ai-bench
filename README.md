@@ -2,7 +2,7 @@
 
 [![SDLC: AI-Native](https://img.shields.io/badge/SDLC-AI--Native-brightgreen.svg)](docs/plans/README.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
+[![Python 3.14+](https://img.shields.io/badge/Python-3.14%2B-3776ab.svg)](pyproject.toml)
 
 An automated, zero-dependency software engineering AI benchmark harness that evaluates coding agents on **any Git repository** using isolated `git worktree` sandboxes and the **Snapshot-Patch-Verify** workflow across two axes:
 
@@ -30,7 +30,7 @@ flowchart LR
 
 ### Requirements
 
-- **Python 3.10+** (pure standard library; `dependencies = []` in `pyproject.toml`)
+- **Python 3.14+** (pure standard library; `dependencies = []` in `pyproject.toml`)
 - **git** with `git worktree` support
 
 ### Installation
@@ -75,8 +75,8 @@ swe-ai-bench report \
 
 > **Quickstart tips**:
 > - **Check installed CLI harnesses**: Every tool in `--matrix` must be installed and authenticated on `PATH` (verify with `which agy claude codex`); missing binaries exit with code `127`. Start with `examples/matrix.antigravity.example.json` (`agy` only: `opus-5.5-high` vs. `gemini-4-neon-high`) if `claude` or `codex` is not installed on your machine, and switch to `examples/matrix.example.json` once all three CLIs are available.
-> - **Target an existing repo with commit history**: `mine-tasks` scans the last 100 non-merge commits that modify both source and test files and skips the initial/root commit. Point `--repo` at an existing active repository (rather than a fresh 1–2 commit starter repo) so it can mine a useful batch of tasks.
-> - **CLI invocation & task curation**: If `swe-ai-bench` is not on your `PATH`, substitute `PYTHONPATH=src python3 -m swe_ai_bench`. Run `agy models` to inspect valid `antigravity` (`agy`) slugs and effort tiers. On polyglot monorepos or single-line commit subjects, curate mined `prompt.md` files and add per-task `test_cmd.txt` overrides as needed.
+> - **Target an existing repo with commit history**: `mine-tasks` scans up to 500 commits (`--max-commits`) with balanced stratified diversity (`--strategy balanced`), automatic PR merge fallback (`--history-mode auto`), 3-way code/test/noise separation, subsystem-level prompt hints (`--prompt-hints dir`), and optional worktree oracle validation (`--verify` / `--verify-cmd`). Point `--repo` at an existing active repository (rather than a fresh 1–2 commit starter repo) and use `--dry-run` to preview candidates before writing task folders.
+> - **CLI invocation & monorepo scoping**: If `swe-ai-bench` is not on your `PATH`, substitute `PYTHONPATH=src python3 -m swe_ai_bench`. Run `agy models` to inspect valid `antigravity` (`agy`) slugs and effort tiers. On polyglot monorepos, pass `--include-path <PREFIX/**>`, `--lang <LANG>`, and `--auto-test-cmd` (or `--verify-cmd`) to generate scoped `test_cmd.txt` overrides automatically.
 
 ---
 
@@ -194,13 +194,13 @@ Each task is a subdirectory under `--tasks-dir` (see the synthetic 6-file exampl
 | `test_patch.diff` (or `eval_patch.diff`) | Recommended | [test_patch.diff](examples/tasks/TASK-001-fix-discount-rounding/test_patch.diff) | Hidden verification test patch applied **after** agent exit and diff capture |
 | `ground_truth.diff` | Optional | [ground_truth.diff](examples/tasks/TASK-001-fix-discount-rounding/ground_truth.diff) | Reference patch used for `ground_truth_lines_changed`, `diff_churn_score`, and `relevant_files` |
 | `test_cmd.txt` | Optional | [test_cmd.txt](examples/tasks/TASK-001-fix-discount-rounding/test_cmd.txt) | Per-task verification command overriding `--test-cmd` |
-| `meta.json` | Optional | [meta.json](examples/tasks/TASK-001-fix-discount-rounding/meta.json) | Display metadata (`short_id`, `title`, `difficulty`, `summary`, `criteria`, `files`) shown in reports |
+| `meta.json` | Optional | [meta.json](examples/tasks/TASK-001-fix-discount-rounding/meta.json) | Display and provenance metadata (`short_id`, `title`, `difficulty`, `summary`, `criteria`, `files`, plus mined `category`, `commit_sha`, `verified`, `warnings`) |
 
 ### Creating Tasks: `mine-tasks` vs. `init-task`
 
 | Method | Best For | What It Creates |
 | :--- | :--- | :--- |
-| `swe-ai-bench mine-tasks` | Bootstrapping tasks from an existing Git history | Scans the last 100 non-merge commits that modify both source and test paths; writes `base_commit.txt`, `prompt.md`, `test_patch.diff`, `ground_truth.diff`, and `meta.json` |
+| `swe-ai-bench mine-tasks` | Bootstrapping balanced, reproducible tasks from Git history | Scans up to 500 commits (`commits` + PR `merges` fallback), filters non-code noise/size/mixed-stack commits, grades `category` and `Easy`/`Medium`/`Hard` difficulty, extracts anti-leakage prompts + public interface hints, and writes `base_commit.txt`, `prompt.md`, `test_patch.diff`, `ground_truth.diff`, `meta.json`, and optional `test_cmd.txt` (`--auto-test-cmd` / `--verify`) |
 | `swe-ai-bench init-task` | Authoring curated or synthetic tasks by hand | Scaffolds `base_commit.txt`, `prompt.md`, empty `test_patch.diff`, and empty `ground_truth.diff` |
 
 ---
@@ -259,7 +259,7 @@ Example `examples/matrix.example.json`:
 
 | Subcommand | Key Flags & Defaults | Purpose |
 | :--- | :--- | :--- |
-| `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`) | Mine tasks (`base_commit.txt`, `prompt.md`, diffs, `meta.json`) from commits modifying both source and test files |
+| `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`), `--max-commits <N>` (`500`), `--history-mode auto\|commits\|merges`, `--strategy balanced\|recent`, `--prompt-hints dir\|none\|files`, `--include-path`/`--exclude-path`, `--lang`, `--auto-test-cmd`, `--verify`/`--verify-cmd`, `--dry-run`, `--overwrite` | Mine representative, noise-filtered tasks (`base_commit.txt`, `prompt.md`, diffs, v1.2 `meta.json`, optional `test_cmd.txt`) with optional `FAIL_TO_PASS` + oracle worktree validation and idempotent re-mining |
 | `init-task` | `--tasks-dir <DIR>`, `--id <TASK_ID>` (req), `--base-commit <SHA>` (`HEAD`) | Scaffold an empty 4-file task directory for manual authoring |
 | `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`300`) | Validate `--matrix` fail-fast, execute `(Tool x Model x Task)` matrix in detached worktrees, and write reports |
 | `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt) | Regenerate `report.md` and `report.html` (with timeout badges); `--tasks-dir` loads per-task `meta.json` |

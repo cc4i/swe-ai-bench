@@ -1,6 +1,6 @@
 # Benchmark AI for SWE Feature Map
 
-**Verified against `5402334` (2026-12-10).**
+**Verified against `8f7c0f1` (2026-12-10).**
 
 Living user-facing and developer-facing surface inventory for **Benchmark AI for SWE**.
 `.sdlc/scripts/check_feature_map.py` enforces that branches modifying surface paths defined in `.sdlc/surface.json` update this file (or provide a `Feature-map: none - <reason>` git commit trailer).
@@ -29,8 +29,8 @@ Living user-facing and developer-facing surface inventory for **Benchmark AI for
 
 ## 3. Benchmark CLI (`python3 -m swe_ai_bench`)
 
-- `mine-tasks`: Mine benchmark tasks (including `meta.json`) from a target Git repository's commit history.
+- `mine-tasks`: Mine representative benchmark tasks from a target Git repository (`--max-commits`, `--history-mode auto|commits|merges`, `--strategy balanced|recent`, 7-step code/test/noise classification, `--prompt-hints dir|none|files` with AST/regex public interface hints, monorepo `--include-path`/`--exclude-path`/`--lang` scoping, `--auto-test-cmd`, opt-in `--verify`/`--verify-cmd` worktree `FAIL_TO_PASS` + oracle checks, `--dry-run`, idempotent re-mining/`--overwrite`, and v1.2 `meta.json` taxonomy/provenance metadata).
 - `init-task`: Scaffold a curated task folder (`base_commit.txt`, `prompt.md`, `test_patch.diff`, `ground_truth.diff`).
-- `run`: Validate `--matrix` fail-fast, execute `(Tool x Model x Task)` benchmark matrices in isolated `git worktree` sandboxes (preserving target-repo `.venv` for verification), and emit `results.jsonl`, `report.md`, `report.html`, and `LIVE_STATUS.md`.
-- `report`: Regenerate Markdown and interactive HTML reports (including timeout badges and `meta.json` catalog metadata) from `results.jsonl`.
+- `run`: Validate `--matrix` fail-fast, execute `(Tool x Model x Task)` benchmark matrices in isolated `git worktree` sandboxes (preserving target-repo `.venv` for verification, enforcing worktree containment in `apply_patch()`, and failing closed when `test_patch.diff` cannot apply), and emit `results.jsonl`, `report.md`, `report.html`, and `LIVE_STATUS.md`.
+- `report`: Regenerate Markdown and interactive HTML reports (including timeout badges, `.diff-easy`/`.diff-medium`/`.diff-hard`/`.diff-standard` badge styling, and `meta.json` catalog metadata) from `results.jsonl`.
 - `monitor`: Inspect or stream live conversation transcripts across `$ANTIGRAVITY_BRAIN_DIR` or Antigravity CLI and IDE brain directories.

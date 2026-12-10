@@ -8,7 +8,13 @@ from pathlib import Path
 import shlex
 import sys
 
-from swe_ai_bench.miner import GitTaskMiner, TaskLoader, init_task_scaffold
+from swe_ai_bench.miner import (
+    GitTaskMiner,
+    MineConfig,
+    MiningSummary,
+    TaskLoader,
+    init_task_scaffold,
+)
 from swe_ai_bench.models import MatrixEntry
 from swe_ai_bench.report import generate_reports, load_records_from_jsonl, load_task_catalog
 from swe_ai_bench.runner import BenchmarkOrchestrator
@@ -99,6 +105,103 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--repo", type=Path, required=True, help="Target Git repository path")
     p_mine.add_argument("--output", type=Path, default=Path(".evals/tasks"), help="Output tasks directory")
     p_mine.add_argument("--max-tasks", type=int, default=10, help="Maximum number of tasks to mine")
+    p_mine.add_argument("--max-commits", type=int, default=500, help="Maximum commits to scan per history pass")
+    p_mine.add_argument("--rev-range", default=None, help="Optional single Git ref/range (e.g. v1.0..HEAD)")
+    p_mine.add_argument("--since", default=None, help="Optional lower commit date bound (--since=<date>)")
+    p_mine.add_argument("--until", default=None, help="Optional upper commit date bound (--until=<date>)")
+    p_mine.add_argument(
+        "--history-mode",
+        choices=("auto", "commits", "merges"),
+        default="auto",
+        help="Commit scan mode: auto (commits + PR merge fallback), commits, or merges",
+    )
+    p_mine.add_argument(
+        "--strategy",
+        choices=("balanced", "recent"),
+        default="balanced",
+        help="Task selection strategy: balanced (stratified diversity) or recent (chronological)",
+    )
+    p_mine.add_argument("--min-lines", type=int, default=1, help="Minimum changed production source lines")
+    p_mine.add_argument("--max-lines", type=int, default=400, help="Maximum changed production source lines")
+    p_mine.add_argument("--max-files", type=int, default=10, help="Maximum changed production source files")
+    p_mine.add_argument("--min-test-lines", type=int, default=1, help="Minimum added non-comment test code lines")
+    p_mine.add_argument(
+        "--prompt-hints",
+        choices=("dir", "none", "files"),
+        default="dir",
+        help="Prompt scope hint level: dir (subsystem dirs), none, or files (exact paths)",
+    )
+    p_mine.add_argument(
+        "--include-path",
+        action="append",
+        default=[],
+        help="Repeatable repo-root-anchored glob/prefix to include (e.g. backend/**)",
+    )
+    p_mine.add_argument(
+        "--exclude-path",
+        action="append",
+        default=[],
+        help="Repeatable repo-root-anchored glob/prefix to exclude",
+    )
+    p_mine.add_argument(
+        "--lang",
+        action="append",
+        default=[],
+        help="Repeatable source language filter (e.g. python, typescript, go)",
+    )
+    p_mine.add_argument(
+        "--allow-mixed-stacks",
+        action="store_true",
+        default=False,
+        help="Allow commits mixing multiple runtime language stacks",
+    )
+    p_mine.add_argument(
+        "--allow-manifest-changes",
+        action="store_true",
+        default=False,
+        help="Allow commits touching dependency manifests (still excluded from ground_truth.diff)",
+    )
+    p_mine.add_argument(
+        "--include-noise",
+        action="store_true",
+        default=False,
+        help="Include commits with noise prefixes (chore:, docs:, Revert, WIP, etc.)",
+    )
+    p_mine.add_argument(
+        "--auto-test-cmd",
+        action="store_true",
+        default=False,
+        help="Auto-detect and write per-task test_cmd.txt for supported stacks",
+    )
+    p_mine.add_argument(
+        "--verify",
+        action="store_true",
+        default=False,
+        help="Validate FAIL_TO_PASS and oracle pass inside an ephemeral WorktreeSandbox",
+    )
+    p_mine.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Explicit verification command (implies --verify; tokenized with shlex.split)",
+    )
+    p_mine.add_argument(
+        "--verify-timeout",
+        type=int,
+        default=120,
+        help="Per-check timeout in seconds during --verify",
+    )
+    p_mine.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview selected candidates and rejection counts without writing to disk",
+    )
+    p_mine.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Overwrite previously mined SHA folders starting from TASK-001 (preserves manual folders)",
+    )
 
     # 3. run
     p_run = sub.add_parser(
@@ -254,6 +357,42 @@ def _run_monitor(brain_dir: Path | None, limit: int, follow: bool, full: bool = 
         return 0
 
 
+def _format_mining_summary(
+    summary: MiningSummary,
+    repo: Path,
+    output: Path,
+    dry_run: bool,
+) -> str:
+    lines: list[str] = []
+    if dry_run:
+        lines.append(
+            f"[DRY RUN] Scanned {summary.scanned_commits} commits; "
+            f"would mine {len(summary.selected_summaries)} tasks from {repo}"
+        )
+    else:
+        lines.append(
+            f"Mined {len(summary.selected_tasks)} benchmark tasks from {repo} into {output} "
+            f"(scanned {summary.scanned_commits} commits)"
+        )
+    if summary.selected_summaries:
+        lines.append("Task ID | SHA | Category | Difficulty | Files/LOC | Verified | Warnings")
+        for item in summary.selected_summaries:
+            warn_str = ", ".join(item.warnings) if item.warnings else "-"
+            lines.append(
+                f"  {item.task_id} | {item.commit_sha[:7]} | {item.category} | {item.difficulty} | "
+                f"{item.src_files_count}f/{item.src_lines}L | {item.verified} | {warn_str}"
+            )
+    nonzero_rejects = sorted(
+        ((reason, count) for reason, count in summary.rejection_counts.items() if count > 0),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    if nonzero_rejects:
+        lines.append("Rejections:")
+        for reason, count in nonzero_rejects:
+            lines.append(f"  - {reason}: {count}")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -264,9 +403,42 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "mine-tasks":
-        miner = GitTaskMiner(args.repo)
-        mined = miner.mine_tasks(output_dir=args.output, max_tasks=args.max_tasks)
-        print(f"Mined {len(mined)} benchmark tasks from {args.repo} into {args.output}")
+        try:
+            verify_cmd_tuple: tuple[str, ...] | None = None
+            if args.verify_cmd is not None:
+                verify_cmd_tuple = tuple(shlex.split(args.verify_cmd))
+            cfg = MineConfig(
+                max_tasks=args.max_tasks,
+                max_commits=args.max_commits,
+                rev_range=args.rev_range,
+                since=args.since,
+                until=args.until,
+                history_mode=args.history_mode,
+                strategy=args.strategy,
+                min_src_lines=args.min_lines,
+                max_src_lines=args.max_lines,
+                max_src_files=args.max_files,
+                min_test_added_lines=args.min_test_lines,
+                prompt_hints=args.prompt_hints,
+                include_paths=tuple(args.include_path),
+                exclude_paths=tuple(args.exclude_path),
+                languages=tuple(args.lang),
+                allow_mixed_stacks=args.allow_mixed_stacks,
+                allow_manifest_changes=args.allow_manifest_changes,
+                include_noise_commits=args.include_noise,
+                auto_test_cmd=args.auto_test_cmd,
+                verify=args.verify,
+                verify_cmd=verify_cmd_tuple,
+                verify_timeout=args.verify_timeout,
+                dry_run=args.dry_run,
+                overwrite=args.overwrite,
+            )
+            miner = GitTaskMiner(args.repo)
+            summary = miner.mine_tasks_with_summary(output_dir=args.output, config=cfg)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(_format_mining_summary(summary, args.repo, args.output, dry_run=args.dry_run))
         return 0
 
     if args.subcommand == "run":

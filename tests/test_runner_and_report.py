@@ -684,6 +684,239 @@ class TestRunnerAndReport(unittest.TestCase):
         # Dynamic Angle 2 hero callout regression count (not hardcoded 0 regressions)
         self.assertIn("<strong>2 regressions</strong>", html_text)
         self.assertNotIn("<strong>0 regressions</strong>", html_text)
+        # Fallback CSS rule for legacy Standard difficulty badge
+        self.assertIn(".diff-standard {", html_text)
+
+    def test_runner_hard_fails_when_test_patch_apply_fails(self):
+        bad_patch = self.tmp_dir / "bad_test.diff"
+        bad_patch.write_text(
+            "diff --git a/tests/test_pricing.py b/tests/test_pricing.py\n"
+            "--- a/tests/test_pricing.py\n"
+            "+++ b/tests/test_pricing.py\n"
+            "@@ -99,1 +99,2 @@\n"
+            "-nonexistent context line\n"
+            "+broken patch line\n",
+            encoding="utf-8",
+        )
+        from swe_ai_bench.models import TaskSpec
+
+        task = TaskSpec(
+            task_id="TASK-BAD-PATCH",
+            base_commit=self.c1_sha,
+            prompt="Fix pricing",
+            test_patch_path=bad_patch,
+        )
+        orchestrator = BenchmarkOrchestrator(
+            repo_path=self.repo_dir,
+            tasks=[task],
+            matrix=[],
+            output_dir=self.tmp_dir / "bad_patch_out",
+            test_cmd=["python3", "-m", "unittest", "discover", "tests", "-v"],
+        )
+        entry = MatrixEntry(
+            tool="custom",
+            model="opus-5.5-high",
+            command_template='python3 -c "print(\'ok\')"',
+        )
+        with patch.object(orchestrator, "_run_command_in_worktree") as mock_cmd:
+            rec = orchestrator.evaluate_single_run(task=task, entry=entry)
+        mock_cmd.assert_not_called()
+        self.assertFalse(rec.correctness.pass_at_1)
+        self.assertEqual(rec.correctness.tests_passed, 0)
+        self.assertEqual(rec.correctness.tests_failed, 1)
+        self.assertEqual(rec.correctness.verification_exit_code, 1)
+
+    def test_cli_mine_tasks_flags_summary_dry_run_and_fail_fast_exit_2(self):
+        parser = build_parser()
+        # Verify defaults for all 23 new flags
+        ns_def = parser.parse_args(["mine-tasks", "--repo", str(self.repo_dir)])
+        self.assertEqual(ns_def.max_tasks, 10)
+        self.assertEqual(ns_def.max_commits, 500)
+        self.assertIsNone(ns_def.rev_range)
+        self.assertIsNone(ns_def.since)
+        self.assertIsNone(ns_def.until)
+        self.assertEqual(ns_def.history_mode, "auto")
+        self.assertEqual(ns_def.strategy, "balanced")
+        self.assertEqual(ns_def.min_lines, 1)
+        self.assertEqual(ns_def.max_lines, 400)
+        self.assertEqual(ns_def.max_files, 10)
+        self.assertEqual(ns_def.min_test_lines, 1)
+        self.assertEqual(ns_def.prompt_hints, "dir")
+        self.assertEqual(ns_def.include_path, [])
+        self.assertEqual(ns_def.exclude_path, [])
+        self.assertEqual(ns_def.lang, [])
+        self.assertFalse(ns_def.allow_mixed_stacks)
+        self.assertFalse(ns_def.allow_manifest_changes)
+        self.assertFalse(ns_def.include_noise)
+        self.assertFalse(ns_def.auto_test_cmd)
+        self.assertFalse(ns_def.verify)
+        self.assertIsNone(ns_def.verify_cmd)
+        self.assertEqual(ns_def.verify_timeout, 120)
+        self.assertFalse(ns_def.dry_run)
+        self.assertFalse(ns_def.overwrite)
+
+        # Verify custom values across all 23 flags
+        ns_full = parser.parse_args(
+            [
+                "mine-tasks",
+                "--repo",
+                str(self.repo_dir),
+                "--output",
+                str(self.tmp_dir / "out"),
+                "--max-tasks",
+                "4",
+                "--max-commits",
+                "200",
+                "--rev-range",
+                "HEAD~1..HEAD",
+                "--since",
+                "2026-01-01",
+                "--until",
+                "2026-12-31",
+                "--history-mode",
+                "merges",
+                "--strategy",
+                "recent",
+                "--min-lines",
+                "3",
+                "--max-lines",
+                "150",
+                "--max-files",
+                "5",
+                "--min-test-lines",
+                "2",
+                "--prompt-hints",
+                "none",
+                "--include-path",
+                "src/**",
+                "--include-path",
+                "tests/**",
+                "--exclude-path",
+                "tests/fixtures/**",
+                "--lang",
+                "python",
+                "--allow-mixed-stacks",
+                "--allow-manifest-changes",
+                "--include-noise",
+                "--auto-test-cmd",
+                "--verify",
+                "--verify-cmd",
+                "pytest -q",
+                "--verify-timeout",
+                "45",
+                "--dry-run",
+                "--overwrite",
+            ]
+        )
+        self.assertEqual(ns_full.max_commits, 200)
+        self.assertEqual(ns_full.history_mode, "merges")
+        self.assertEqual(ns_full.strategy, "recent")
+        self.assertEqual(ns_full.prompt_hints, "none")
+        self.assertEqual(ns_full.include_path, ["src/**", "tests/**"])
+        self.assertEqual(ns_full.exclude_path, ["tests/fixtures/**"])
+        self.assertEqual(ns_full.lang, ["python"])
+        self.assertTrue(ns_full.allow_mixed_stacks)
+        self.assertTrue(ns_full.allow_manifest_changes)
+        self.assertTrue(ns_full.include_noise)
+        self.assertTrue(ns_full.auto_test_cmd)
+        self.assertTrue(ns_full.verify)
+        self.assertEqual(ns_full.verify_cmd, "pytest -q")
+        self.assertEqual(ns_full.verify_timeout, 45)
+        self.assertTrue(ns_full.dry_run)
+        self.assertTrue(ns_full.overwrite)
+
+        # --dry-run exits 0, prints [DRY RUN] + candidate row + rejection count, writes 0 dirs
+        dry_out = self.tmp_dir / "cli_dry_out"
+        buf_out = io.StringIO()
+        with patch("sys.stdout", buf_out):
+            rc_dry = cli_main(["mine-tasks", "--repo", str(self.repo_dir), "--output", str(dry_out), "--dry-run"])
+        self.assertEqual(rc_dry, 0)
+        self.assertFalse(dry_out.exists())
+        dry_txt = buf_out.getvalue()
+        self.assertIn("[DRY RUN]", dry_txt)
+        self.assertIn("TASK-001-", dry_txt)
+        self.assertIn("bugfix", dry_txt)
+        self.assertIn("root_commit", dry_txt)
+
+        # Normal run exits 0, writes tasks, prints Mined summary table
+        real_out = self.tmp_dir / "cli_real_out"
+        buf_real = io.StringIO()
+        with patch("sys.stdout", buf_real):
+            rc_real = cli_main(["mine-tasks", "--repo", str(self.repo_dir), "--output", str(real_out)])
+        self.assertEqual(rc_real, 0)
+        self.assertTrue(real_out.is_dir())
+        real_txt = buf_real.getvalue()
+        self.assertIn("Mined 1 benchmark tasks", real_txt)
+        self.assertIn("TASK-001-", real_txt)
+
+        # Fail-fast exit code 2 on invalid CLI arguments, quotes, refs, missing/non-Git repo
+        non_git = self.tmp_dir / "non_git_cli"
+        non_git.mkdir()
+        bad_invocations = [
+            ["mine-tasks", "--repo", str(self.repo_dir), "--max-tasks", "0"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--min-lines", "50", "--max-lines", "10"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--verify-timeout", "0"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--verify-cmd", ""],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--verify-cmd", "unterminated 'quote"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--rev-range=--exec=id"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--rev-range", "a b"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--rev-range", "nonexistent_ref_xyz"],
+            ["mine-tasks", "--repo", str(self.tmp_dir / "does_not_exist")],
+            ["mine-tasks", "--repo", str(non_git)],
+        ]
+        for idx, argv in enumerate(bad_invocations):
+            fail_out = self.tmp_dir / f"fail_out_{idx}"
+            err_buf = io.StringIO()
+            with self.subTest(argv=argv), patch("sys.stderr", err_buf):
+                rc = cli_main([*argv, "--output", str(fail_out)])
+            self.assertEqual(rc, 2)
+            self.assertIn("Error:", err_buf.getvalue())
+            self.assertFalse(fail_out.exists())
+
+        # run auto-mining fallback when --tasks-dir is empty invokes GitTaskMiner cleanly
+        auto_tasks = self.tmp_dir / "auto_run_tasks"
+        auto_out = self.tmp_dir / "auto_run_out"
+        matrix_file = self.tmp_dir / "auto_matrix.json"
+        matrix_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "tool": "custom",
+                        "model": "opus-5.5-high",
+                        "command_template": 'python3 -c "print(\'ok\')"',
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        run_out_buf = io.StringIO()
+        with patch("sys.stdout", run_out_buf):
+            rc_run = cli_main(
+                [
+                    "run",
+                    "--repo",
+                    str(self.repo_dir),
+                    "--tasks-dir",
+                    str(auto_tasks),
+                    "--output-dir",
+                    str(auto_out),
+                    "--matrix",
+                    str(matrix_file),
+                ]
+            )
+        self.assertEqual(rc_run, 0)
+        self.assertTrue(auto_tasks.is_dir())
+        self.assertEqual(len(list(auto_tasks.glob("TASK-*"))), 1)
+
+    def test_pyproject_python_314_floor_and_tool_pins(self):
+        import tomllib
+
+        repo_root = Path(__file__).resolve().parent.parent
+        data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(data["project"]["requires-python"], ">=3.14")
+        self.assertEqual(data["project"]["dependencies"], [])
+        self.assertEqual(data["tool"]["ruff"]["target-version"], "py314")
+        self.assertEqual(data["tool"]["mypy"]["python_version"], "3.14")
 
 
 if __name__ == "__main__":
