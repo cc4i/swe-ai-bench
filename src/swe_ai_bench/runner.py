@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-import subprocess
 
 from swe_ai_bench.adapters import create_adapter
 from swe_ai_bench.models import (
@@ -18,7 +17,7 @@ from swe_ai_bench.models import (
     TaskSpec,
 )
 from swe_ai_bench.report import generate_reports, load_task_catalog
-from swe_ai_bench.sandbox import WorktreeSandbox
+from swe_ai_bench.sandbox import WorktreeSandbox, run_command_in_worktree
 from swe_ai_bench.telemetry import (
     calculate_diff_churn_score,
     detect_dependency_hallucinations,
@@ -51,36 +50,10 @@ class BenchmarkOrchestrator:
         self.tasks_dir = tasks_dir
 
     def _run_command_in_worktree(self, worktree_path: Path, cmd: list[str]) -> tuple[int, str]:
-        import os
-
-        env = os.environ.copy()
-        wt_paths: list[str] = []
-        src_dir = worktree_path / "src"
-        if src_dir.is_dir():
-            wt_paths.append(str(src_dir))
-        wt_paths.append(str(worktree_path))
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = ":".join(wt_paths + ([existing_pp] if existing_pp else []))
-        venv_dir = worktree_path / ".venv"
-        venv_bin = venv_dir / "bin"
-        if venv_bin.is_dir():
-            env["VIRTUAL_ENV"] = str(venv_dir)
-            existing_path = env.get("PATH", "")
-            env["PATH"] = (
-                f"{venv_bin}{os.pathsep}{existing_path}" if existing_path else str(venv_bin)
-            )
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=worktree_path,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-            )
-            return proc.returncode, f"{proc.stdout}\n{proc.stderr}"
-        except Exception as exc:
-            return 1, str(exc)
+        rc, out, _timed_out = run_command_in_worktree(
+            worktree_path, cmd, timeout_seconds=self.timeout_seconds
+        )
+        return rc, out
 
     def _write_live_status(
         self,
@@ -225,17 +198,23 @@ class BenchmarkOrchestrator:
                 if l_code != 0:
                     linter_warnings = max(1, len([ln for ln in l_out.splitlines() if ln.strip()]))
 
-            # 4. Apply hidden ground-truth verification test patch
-            sandbox.apply_patch(task.test_patch_path)
+            # 4. Apply hidden ground-truth verification test patch (fail closed if patch cannot apply)
+            patch_ok = sandbox.apply_patch(task.test_patch_path)
 
             # 5. Run verification test suite (per-task override if defined, else runner default)
-            effective_test_cmd = task.test_cmd or self.test_cmd
-            v_code, v_out = self._run_command_in_worktree(sandbox.worktree_path, effective_test_cmd)
-            tests_passed, tests_failed = parse_test_runner_output(v_out, exit_code=v_code)
-            pass_at_1 = (v_code == 0) and (
-                not exec_res["timed_out"]
-                or ((lines_added + lines_deleted > 0) and tests_passed > 0 and tests_failed == 0)
-            )
+            if not patch_ok:
+                v_code = 1
+                tests_passed = 0
+                tests_failed = 1
+                pass_at_1 = False
+            else:
+                effective_test_cmd = task.test_cmd or self.test_cmd
+                v_code, v_out = self._run_command_in_worktree(sandbox.worktree_path, effective_test_cmd)
+                tests_passed, tests_failed = parse_test_runner_output(v_out, exit_code=v_code)
+                pass_at_1 = (v_code == 0) and (
+                    not exec_res["timed_out"]
+                    or ((lines_added + lines_deleted > 0) and tests_passed > 0 and tests_failed == 0)
+                )
 
             # 6. Compute 4-layer metrics
             parsed_telemetry = parse_agent_telemetry(

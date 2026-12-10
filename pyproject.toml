@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Automated, reproducible Snapshot-Patch-Verify SWE AI benchmark harness for any Git repository."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 dependencies = []
 
 [project.scripts]
@@ -18,7 +18,7 @@ swe-ai-bench = "swe_ai_bench.cli:main"
 where = ["src"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py314"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.14"

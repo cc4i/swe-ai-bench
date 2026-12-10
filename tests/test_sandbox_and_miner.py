@@ -264,35 +264,56 @@ class TestSandboxAndMiner(unittest.TestCase):
         )
 
         tasks_out = self.tmp_dir / "mined_meta"
-        mined = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_out, max_tasks=3)
+        from swe_ai_bench.miner import MineConfig
+
+        mined = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_out,
+            config=MineConfig(max_tasks=3, strategy="recent"),
+        )
         self.assertEqual(len(mined), 3)
 
+        expected_meta_keys = {
+            "short_id",
+            "title",
+            "difficulty",
+            "summary",
+            "criteria",
+            "files",
+            "category",
+            "commit_sha",
+            "verified",
+            "warnings",
+        }
         # Newest commit (TASK-001): >240-char summary truncated to 240 via [:237] + "..."
         m1 = json.loads((tasks_out / mined[0].task_id / "meta.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(m1.keys()), {"short_id", "title", "difficulty", "summary", "criteria", "files"})
+        self.assertEqual(set(m1.keys()), expected_meta_keys)
         self.assertEqual(m1["short_id"], "TASK-001")
         self.assertEqual(m1["title"], "Short subject")
-        self.assertEqual(m1["difficulty"], "Standard")
+        self.assertEqual(m1["difficulty"], "Easy")
         self.assertEqual(len(m1["summary"]), 240)
         self.assertTrue(m1["summary"].endswith("..."))
         self.assertEqual(m1["summary"], "S" * 237 + "...")
+        self.assertFalse(m1["verified"])
+        self.assertRegex(m1["commit_sha"], r"^[0-9a-f]{40}$")
 
         # Second commit (TASK-002): >120-char subject truncated to 120 via [:117] + "...",
-        # first paragraph joined with spaces, (+more) on files & criteria
+        # first paragraph joined with spaces, (+more) on files & criteria, 6 files -> Hard
         m2 = json.loads((tasks_out / mined[1].task_id / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(m2.keys()), expected_meta_keys)
         self.assertEqual(m2["short_id"], "TASK-002")
+        self.assertEqual(m2["difficulty"], "Hard")
         self.assertEqual(len(m2["title"]), 120)
         self.assertTrue(m2["title"].endswith("..."))
         self.assertEqual(m2["summary"], "First paragraph line one and line two continuing the summary.")
         self.assertIn("(+more)", m2["files"])
         self.assertIn("(+more)", m2["criteria"])
 
-        # Catalog loader loads all mined meta.json cleanly
+        # Catalog loader loads all mined meta.json cleanly (ignoring additive v1.2 keys)
         catalog = load_task_catalog(tasks_out)
         self.assertEqual(catalog[mined[0].task_id]["title"], "Short subject")
         self.assertEqual(catalog[mined[1].task_id]["summary"], m2["summary"])
 
-        # Empty-subject and single-line fallback checks on _build_mined_meta
+        # Empty-subject, %b body, and %B single-line fallback checks on _build_mined_meta
         from swe_ai_bench.miner import _build_mined_meta
 
         empty_meta = _build_mined_meta(9, "TASK-009-abc", "   ", "", ["a.py"], ["tests/test_a.py"])
@@ -300,6 +321,15 @@ class TestSandboxAndMiner(unittest.TestCase):
         self.assertEqual(empty_meta["summary"], "TASK-009-abc")
         single_meta = _build_mined_meta(10, "TASK-010-def", "One-line fix", "One-line fix", ["a.py"], ["tests/test_a.py"])
         self.assertEqual(single_meta["summary"], "One-line fix")
+        body_only_meta = _build_mined_meta(
+            11,
+            "TASK-011-ghi",
+            "Subject line",
+            "First body line\nsecond body line\n\nSecond paragraph ignored.",
+            ["a.py"],
+            ["tests/test_a.py"],
+        )
+        self.assertEqual(body_only_meta["summary"], "First body line second body line")
 
     def test_sandbox_and_miner_ignore_inherited_git_hook_env(self):
         with patch.dict(os.environ, {"GIT_DIR": ".git", "GIT_INDEX_FILE": ".git/index"}, clear=False):
@@ -310,6 +340,170 @@ class TestSandboxAndMiner(unittest.TestCase):
                 stats = sandbox.capture_diff_stats()
                 self.assertEqual(stats["edited_files"], [])
                 self.assertTrue(sandbox.apply_patch(mined[0].test_patch_path))
+
+    def test_run_command_in_worktree_env_isolation_timeout_and_errors(self):
+        import sys
+        from swe_ai_bench.sandbox import run_command_in_worktree
+
+        wt = self.tmp_dir / "wt_cmd_src"
+        (wt / "src").mkdir(parents=True)
+        (wt / ".venv" / "bin").mkdir(parents=True)
+
+        # Strips GIT_DIR / GIT_INDEX_FILE, prepends src + wt, activates .venv
+        with patch.dict(
+            os.environ,
+            {
+                "GIT_DIR": ".git",
+                "GIT_INDEX_FILE": ".git/index",
+                "PYTHONPATH": "/existing/pp",
+                "PATH": "/usr/bin:/bin",
+            },
+            clear=False,
+        ):
+            rc, out, timed_out = run_command_in_worktree(
+                wt,
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; print(os.environ.get('GIT_DIR', 'CLEAN')); "
+                    "print(os.environ.get('GIT_INDEX_FILE', 'CLEAN')); "
+                    "print(os.environ['PYTHONPATH']); "
+                    "print(os.environ['VIRTUAL_ENV']); "
+                    "print(os.environ['PATH'].split(os.pathsep)[0])",
+                ],
+                timeout_seconds=10,
+            )
+        self.assertEqual(rc, 0)
+        self.assertFalse(timed_out)
+        lines = out.strip().splitlines()
+        self.assertEqual(lines[0], "CLEAN")
+        self.assertEqual(lines[1], "CLEAN")
+        self.assertEqual(lines[2], f"{wt / 'src'}:{wt}:/existing/pp")
+        self.assertEqual(lines[3], str(wt / ".venv"))
+        self.assertEqual(lines[4], str(wt / ".venv" / "bin"))
+
+        # Timeout returns (124, ..., True)
+        rc_to, _out_to, timed_out_flag = run_command_in_worktree(
+            wt,
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout_seconds=1,
+        )
+        self.assertEqual(rc_to, 124)
+        self.assertTrue(timed_out_flag)
+
+        # Missing binary returns (1, err, False)
+        rc_err, out_err, timed_out_err = run_command_in_worktree(
+            wt,
+            ["definitely_missing_binary_swe_bench_xyz"],
+            timeout_seconds=5,
+        )
+        self.assertEqual(rc_err, 1)
+        self.assertFalse(timed_out_err)
+        self.assertTrue(out_err.strip())
+
+        # WorktreeSandbox.run_command delegates cleanly
+        with WorktreeSandbox(self.repo_dir, self.c1_sha) as sandbox:
+            rc_sb, out_sb, to_sb = sandbox.run_command(
+                [sys.executable, "-c", "print('from_sandbox')"],
+                timeout_seconds=10,
+            )
+        self.assertEqual(rc_sb, 0)
+        self.assertFalse(to_sb)
+        self.assertIn("from_sandbox", out_sb)
+
+    def test_apply_patch_resets_deleted_targets_ignores_hunk_lines_and_blocks_traversal(self):
+        git_env = _clean_git_env()
+        # Add a legacy test file in base commit, then delete it in a later commit
+        (self.repo_dir / "tests" / "test_legacy.py").write_text(
+            "def test_old():\n    assert True\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "Add legacy test"],
+            cwd=self.repo_dir,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo_dir, env=git_env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        (self.repo_dir / "tests" / "test_legacy.py").unlink()
+        (self.repo_dir / "tests" / "test_new_hunk.py").write_text(
+            "def test_header_like_hunk():\n    s = '+++ b/../../escaped.py'\n    assert s\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "-A"], cwd=self.repo_dir, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "Replace legacy test with new test"],
+            cwd=self.repo_dir,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo_dir, env=git_env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        del_patch = self.tmp_dir / "delete_and_hunk.diff"
+        diff_text = subprocess.run(
+            ["git", "diff", "--no-renames", base_sha, head_sha, "--", "tests/test_legacy.py", "tests/test_new_hunk.py"],
+            cwd=self.repo_dir,
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        del_patch.write_text(diff_text, encoding="utf-8")
+
+        outside_sentinel = self.tmp_dir / "outside_secret.txt"
+        outside_sentinel.write_text("must survive", encoding="utf-8")
+
+        with WorktreeSandbox(self.repo_dir, base_sha) as sandbox:
+            # Agent edits the file that the test patch deletes — apply_patch must reset it and succeed!
+            (sandbox.worktree_path / "tests" / "test_legacy.py").write_text(
+                "# agent dirty edit\ndef test_old():\n    assert 1 == 1\n", encoding="utf-8"
+            )
+            self.assertTrue(sandbox.apply_patch(del_patch))
+            self.assertFalse((sandbox.worktree_path / "tests" / "test_legacy.py").exists())
+            self.assertTrue((sandbox.worktree_path / "tests" / "test_new_hunk.py").exists())
+
+            # Traversal patch header must return False and NEVER unlink outside files
+            rel_escape = os.path.relpath(outside_sentinel, sandbox.worktree_path)
+            traversal_patch = self.tmp_dir / "traversal.diff"
+            traversal_patch.write_text(
+                f"diff --git a/{rel_escape} b/{rel_escape}\n"
+                f"--- a/{rel_escape}\n"
+                f"+++ /dev/null\n"
+                f"@@ -1 +0,0 @@\n"
+                f"-must survive\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(sandbox.apply_patch(traversal_patch))
+            self.assertTrue(outside_sentinel.exists())
+            self.assertEqual(outside_sentinel.read_text(encoding="utf-8"), "must survive")
+
+            # Agent-created untracked in-worktree symlink colliding with a newly added test path must unlink ONLY the symlink
+            untracked_symlink = sandbox.worktree_path / "tests" / "test_new_hunk.py"
+            untracked_symlink.unlink(missing_ok=True)
+            untracked_symlink.symlink_to(sandbox.worktree_path / "src" / "pricing.py")
+            new_only_patch = self.tmp_dir / "new_only.diff"
+            new_only_patch.write_text(
+                subprocess.run(
+                    ["git", "diff", "--no-renames", base_sha, head_sha, "--", "tests/test_new_hunk.py"],
+                    cwd=self.repo_dir,
+                    env=git_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout,
+                encoding="utf-8",
+            )
+            self.assertTrue(sandbox.apply_patch(new_only_patch))
+            self.assertTrue((sandbox.worktree_path / "src" / "pricing.py").exists())
+            self.assertFalse(untracked_symlink.is_symlink())
+            self.assertTrue(untracked_symlink.is_file())
 
 
 if __name__ == "__main__":
