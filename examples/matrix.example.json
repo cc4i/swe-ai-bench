@@ -13,7 +13,6 @@
   },
   {
     "tool": "codex",
-    "model": "gpt-5.2",
-    "command_template": "codex exec --model {model} {prompt}"
+    "model": "gpt-5.2"
   }
 ]

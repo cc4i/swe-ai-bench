@@ -1,10 +1,11 @@
-"""Headless CLI Tool Adapters for Antigravity (agy), Claude Code (claude), and custom commands."""
+"""Headless CLI Tool Adapters for Antigravity (agy), Claude Code (claude), Codex (codex), and custom commands."""
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import threading
@@ -12,9 +13,14 @@ import time
 from typing import Any
 
 from swe_ai_bench.models import MatrixEntry
+from swe_ai_bench.sandbox import _terminate_process_group
 
 DEFAULT_CLI_BRAIN_PARTS: tuple[str, str, str] = ("." + "gemini", "antigravity-cli", "brain")
 DEFAULT_BRAIN_PARTS: tuple[str, str, str] = ("." + "gemini", "antigravity", "brain")
+
+_CLAIMED_TRANSCRIPTS_LOCK = threading.Lock()
+_CLAIMED_TRANSCRIPTS: set[str] = set()
+_PLACEHOLDER_RE = re.compile(r"\{model\}|\{prompt\}")
 
 
 def resolve_brain_dir(brain_dir: Path | None = None) -> Path:
@@ -211,6 +217,17 @@ def summarize_brain_conversations(
     return summaries
 
 
+def _worktree_needles(worktree_path: Path) -> tuple[str, ...]:
+    needles: list[str] = [str(worktree_path)]
+    try:
+        resolved = str(worktree_path.resolve())
+        if resolved not in needles:
+            needles.append(resolved)
+    except OSError:
+        pass
+    return tuple(n for n in needles if n)
+
+
 class BaseToolAdapter:
     """Base adapter interface for autonomous CLI agent harnesses."""
 
@@ -231,6 +248,7 @@ class BaseToolAdapter:
         stream_progress: bool = True,
         brain_dir: Path | None = None,
         step_callback: Any = None,
+        concurrent_mode: bool = False,
     ) -> dict[str, Any]:
         cmd, env = self.build_command_and_env(prompt=prompt, model=model, extra_env=extra_env)
         start = time.monotonic()
@@ -265,6 +283,7 @@ class BaseToolAdapter:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=(os.name == "posix"),
             )
         except FileNotFoundError as exc:
             wall_clock = round(time.monotonic() - start, 2)
@@ -303,16 +322,29 @@ class BaseToolAdapter:
         full_transcript = env.get("BENCHMARK_FULL_TRANSCRIPT") in ("1", "true", "TRUE")
         step_max_len = 0 if full_transcript else 240
         active_conv_steps = 0
+        wt_needles = _worktree_needles(worktree_path)
+        owned_conv_key: str | None = None
+
+        def _is_eligible_concurrent(conv_key: str, raw_text: str) -> bool:
+            nonlocal owned_conv_key
+            if conv_key == owned_conv_key:
+                return True
+            if conv_key in pre_existing_convs:
+                return False
+            if not any(needle in raw_text for needle in wt_needles):
+                return False
+            with _CLAIMED_TRANSCRIPTS_LOCK:
+                if conv_key in _CLAIMED_TRANSCRIPTS:
+                    return False
+                _CLAIMED_TRANSCRIPTS.add(conv_key)
+                owned_conv_key = conv_key
+                return True
 
         while proc.poll() is None:
             elapsed = time.monotonic() - start
             if elapsed >= timeout_seconds:
                 timed_out = True
-                proc.kill()
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+                _terminate_process_group(proc)
                 break
 
             if stream_progress:
@@ -323,7 +355,9 @@ class BaseToolAdapter:
                         if not child.is_dir():
                             continue
                         conv_key = str(child.resolve())
-                        if brain_dir is None and conv_key in pre_existing_convs:
+                        if brain_dir is None and not concurrent_mode and conv_key in pre_existing_convs:
+                            continue
+                        if concurrent_mode and brain_dir is None and owned_conv_key is not None and conv_key != owned_conv_key:
                             continue
                         tpath = _resolve_transcript_file(child)
                         if not tpath.exists():
@@ -331,7 +365,11 @@ class BaseToolAdapter:
                         try:
                             if tpath.stat().st_mtime < wall_start - 1.0:
                                 continue
-                            lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                            raw_text = tpath.read_text(encoding="utf-8", errors="ignore")
+                            if concurrent_mode and brain_dir is None:
+                                if not _is_eligible_concurrent(conv_key, raw_text):
+                                    continue
+                            lines = raw_text.splitlines()
                             prev_idx = seen_counts.get(conv_key, 0)
                             if len(lines) > prev_idx:
                                 active_conv_steps = len(lines)
@@ -343,7 +381,8 @@ class BaseToolAdapter:
                                         max_text_len=step_max_len,
                                     )
                                     if formatted:
-                                        print(formatted, flush=True)
+                                        if not concurrent_mode:
+                                            print(formatted, flush=True)
                                         if step_callback is not None:
                                             step_callback(formatted, elapsed, active_conv_steps)
                                 seen_counts[conv_key] = len(lines)
@@ -355,7 +394,7 @@ class BaseToolAdapter:
                     step_callback(None, elapsed, active_conv_steps)
                     last_tick = elapsed
 
-                if time.monotonic() - last_heartbeat >= 15.0:
+                if not concurrent_mode and time.monotonic() - last_heartbeat >= 15.0:
                     hb_msg = f"  ↳ [{elapsed:5.1f}s] Agent running... (steps={active_conv_steps})"
                     print(hb_msg, flush=True)
                     last_heartbeat = time.monotonic()
@@ -375,7 +414,9 @@ class BaseToolAdapter:
                 if not child.is_dir():
                     continue
                 conv_key = str(child.resolve())
-                if brain_dir is None and conv_key in pre_existing_convs:
+                if brain_dir is None and not concurrent_mode and conv_key in pre_existing_convs:
+                    continue
+                if concurrent_mode and brain_dir is None and owned_conv_key is not None and conv_key != owned_conv_key:
                     continue
                 tpath = _resolve_transcript_file(child)
                 if not tpath.exists():
@@ -384,7 +425,16 @@ class BaseToolAdapter:
                     mtime = tpath.stat().st_mtime
                 except OSError:
                     continue
-                if mtime >= wall_start - 1.0 and mtime > best_mtime:
+                if mtime < wall_start - 1.0:
+                    continue
+                if concurrent_mode and brain_dir is None:
+                    try:
+                        raw_text = tpath.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    if not _is_eligible_concurrent(conv_key, raw_text):
+                        continue
+                if mtime > best_mtime:
                     best_mtime = mtime
                     active_transcript_path = tpath
 
@@ -438,16 +488,61 @@ class ClaudeCodeAdapter(BaseToolAdapter):
             "claude",
             "-p",
             prompt,
+            "--model",
+            model,
+            "--output-format",
+            "json",
             "--dangerously-skip-permissions",
         ]
         return cmd, env
 
 
-class CommandTemplateAdapter(BaseToolAdapter):
-    """Configurable CLI adapter supporting custom command templates (or test/mock scripts)."""
+class CodexAdapter(BaseToolAdapter):
+    """Headless CLI adapter for OpenAI Codex CLI (`codex exec --json`)."""
 
-    def __init__(self, command_template: str) -> None:
+    def build_command_and_env(
+        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        cmd = [
+            "codex",
+            "exec",
+            "--json",
+            "--model",
+            model,
+            "--sandbox",
+            "workspace-write",
+            "--",
+            prompt,
+        ]
+        return cmd, env
+
+
+class CommandTemplateAdapter(BaseToolAdapter):
+    """Configurable CLI adapter supporting safe token-level command templates or explicit argv lists."""
+
+    def __init__(
+        self,
+        command_template: str | None = None,
+        argv: tuple[str, ...] | list[str] | None = None,
+    ) -> None:
+        if (command_template is None) == (argv is None):
+            raise ValueError("Provide exactly one of 'command_template' or 'argv'.")
         self.command_template = command_template
+        self._tokens: list[str]
+        if argv is not None:
+            tokens = list(argv)
+        else:
+            assert command_template is not None
+            try:
+                tokens = shlex.split(command_template)
+            except ValueError as exc:
+                raise ValueError(f"Invalid command_template syntax: {exc}") from exc
+        if not tokens or not isinstance(tokens[0], str) or not tokens[0].strip():
+            raise ValueError("Adapter command must contain a non-empty executable token.")
+        self._tokens = tokens
 
     def build_command_and_env(
         self, prompt: str, model: str, extra_env: dict[str, str] | None = None
@@ -457,20 +552,27 @@ class CommandTemplateAdapter(BaseToolAdapter):
         env["BENCHMARK_PROMPT"] = prompt
         if extra_env:
             env.update(extra_env)
-        rendered = self.command_template.replace("{model}", model).replace("{prompt}", prompt)
-        cmd = shlex.split(rendered)
+
+        def _subst(match: re.Match[str]) -> str:
+            return model if match.group(0) == "{model}" else prompt
+
+        cmd = [_PLACEHOLDER_RE.sub(_subst, tok) for tok in self._tokens]
         return cmd, env
 
 
 def create_adapter(entry: MatrixEntry) -> BaseToolAdapter:
     """Factory returning the appropriate tool adapter for a MatrixEntry."""
-    if entry.command_template:
-        return CommandTemplateAdapter(entry.command_template)
+    if entry.argv is not None:
+        return CommandTemplateAdapter(argv=entry.argv)
+    if entry.command_template is not None:
+        return CommandTemplateAdapter(command_template=entry.command_template)
     tool_norm = entry.tool.lower().strip()
     if tool_norm in ("antigravity", "agy"):
         return AntigravityAdapter()
     if tool_norm in ("claude-code", "claude"):
         return ClaudeCodeAdapter()
+    if tool_norm in ("codex", "codex-cli"):
+        return CodexAdapter()
     raise ValueError(
-        f"Unsupported tool '{entry.tool}'. Use 'antigravity', 'claude-code', or provide a command_template."
+        f"Unsupported tool '{entry.tool}'. Use 'antigravity', 'claude-code', 'codex', or provide 'command_template'/'argv'."
     )

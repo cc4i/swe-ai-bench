@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 import fnmatch
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -617,6 +618,25 @@ def _strip_git_trailers(body: str) -> str:
     return "\n".join(lines[:end]).strip()
 
 
+_VERIFICATION_STAT_RE = re.compile(
+    r"(?i)\b\d+\s+(?:passed|failed|skipped|xfailed|xpassed|errors?)\b"
+    r"|\bratchet\s+\d+\s*/\s*\d+\b"
+    r"|\b(?:ruff|mypy|eslint|tsc|lint)\s+(?:is\s+)?clean\b"
+)
+
+
+def _strip_verification_stat_lines(body: str) -> str:
+    """Drop author verification-stat lines (suite counts, ratchets, 'ruff clean') and collapse blank runs."""
+    kept: list[str] = []
+    for line in body.splitlines():
+        if _VERIFICATION_STAT_RE.search(line):
+            continue
+        if not line.strip() and (not kept or not kept[-1].strip()):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def _truncate_signature_header(line: str) -> str:
     """Truncate a non-Python declaration at '{', ';', or top-level '=' (depth 0, excluding =>, ==, !=, <=, >=)."""
     depth = 0
@@ -672,6 +692,31 @@ def _format_py_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     args_str = ast.unparse(node.args)
     ret_str = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
     return f"{prefix} {node.name}({args_str}){ret_str}"
+
+
+_PY_SIG_ARGS_RE = re.compile(r"\bdef\s+[A-Za-z_]\w*\((?P<args>.*)\)")
+
+
+def _py_signature_fully_mentioned(sig: str, name: str, mentioned_idents: set[str]) -> bool:
+    """True when the symbol name and every parameter name (excluding self/cls) appear in the commit text."""
+    if name not in mentioned_idents:
+        return False
+    m = _PY_SIG_ARGS_RE.search(sig)
+    if not m:
+        return True
+    try:
+        args_node = ast.parse(f"def _f({m.group('args')}): pass").body[0]
+    except SyntaxError:
+        return False
+    if not isinstance(args_node, ast.FunctionDef):
+        return False
+    a = args_node.args
+    params = [arg.arg for arg in (*a.posonlyargs, *a.args, *a.kwonlyargs)]
+    if a.vararg is not None:
+        params.append(a.vararg.arg)
+    if a.kwarg is not None:
+        params.append(a.kwarg.arg)
+    return all(p in mentioned_idents for p in params if p not in ("self", "cls"))
 
 
 def _collect_py_public_symbols(source_text: str) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
@@ -747,14 +792,18 @@ def _extract_expected_interfaces(
         except (subprocess.SubprocessError, SyntaxError, ValueError):
             continue
         for name, sig in new_top.items():
-            if name not in old_top and name in test_idents and name not in mentioned_idents:
+            if (
+                name not in old_top
+                and name in test_idents
+                and not _py_signature_fully_mentioned(sig, name, mentioned_idents)
+            ):
                 _add(sig)
         for (cls_name, method_name), sig in new_methods.items():
             if (
                 cls_name in old_top
                 and (cls_name, method_name) not in old_methods
                 and method_name in test_idents
-                and method_name not in mentioned_idents
+                and not _py_signature_fully_mentioned(sig, method_name, mentioned_idents)
             ):
                 _add(sig)
 
@@ -1052,7 +1101,7 @@ def _infer_test_cmd(
                 for p in runnable
             }
         )
-        return ["go", "test", *pkgs]
+        return ["go", "test", "-v", *pkgs]
 
     if stack == "rust":
         return ["cargo", "test"]
@@ -1490,11 +1539,11 @@ class GitTaskMiner:
         raw_body = self._run_git(
             ["log", "-1", "--format=%b", commit_sha], git_env, check=False
         ).stdout
-        stripped_body = _strip_git_trailers(raw_body)
+        stripped_body = _strip_verification_stat_lines(_strip_git_trailers(raw_body))
         warnings: list[str] = []
         if manifest_files:
             warnings.append("manifest_modified")
-        if not stripped_body and len(subject) < 80:
+        if not stripped_body:
             warnings.append("sparse_commit_message")
 
         expected_interfaces = _extract_expected_interfaces(
@@ -1618,6 +1667,8 @@ class GitTaskMiner:
         rejection_counts: dict[str, int] = {k: 0 for k in REJECTION_REASON_KEYS}
 
         seen_scanned_shas: set[str] = set()
+        accepted_shas: set[str] = set()
+        seen_diff_fingerprints: set[str] = set()
         candidates: list[_CandidateRecord] = []
         scan_order = 0
 
@@ -1627,6 +1678,13 @@ class GitTaskMiner:
                 if commit_sha in seen_scanned_shas:
                     continue
                 seen_scanned_shas.add(commit_sha)
+                parents = parents_str.split()
+                if len(parents) > 1 and (
+                    any(p in accepted_shas for p in parents[1:])
+                    or (not cfg.overwrite and any(p[:7].lower() in existing_shas for p in parents[1:]))
+                ):
+                    scan_order += 1
+                    continue
                 rec = self._evaluate_commit_static(
                     commit_sha=commit_sha,
                     parents_str=parents_str,
@@ -1640,6 +1698,13 @@ class GitTaskMiner:
                 )
                 scan_order += 1
                 if rec is not None:
+                    fp = hashlib.sha256(
+                        f"{rec.src_diff}\x00{rec.test_diff}".encode("utf-8")
+                    ).hexdigest()
+                    if fp in seen_diff_fingerprints:
+                        continue
+                    seen_diff_fingerprints.add(fp)
+                    accepted_shas.add(commit_sha)
                     candidates.append(rec)
 
         if cfg.history_mode == "merges":

@@ -269,6 +269,8 @@ diff --git a/pyproject.toml b/pyproject.toml
     def test_create_adapter_public_surface_only(self):
         import swe_ai_bench.adapters as adapters_mod
 
+        from swe_ai_bench.adapters import CodexAdapter
+
         adapter_classes = {name for name in dir(adapters_mod) if name.endswith("Adapter")}
         self.assertEqual(
             adapter_classes,
@@ -276,6 +278,7 @@ diff --git a/pyproject.toml b/pyproject.toml
                 "BaseToolAdapter",
                 "AntigravityAdapter",
                 "ClaudeCodeAdapter",
+                "CodexAdapter",
                 "CommandTemplateAdapter",
             },
         )
@@ -292,15 +295,24 @@ diff --git a/pyproject.toml b/pyproject.toml
             ClaudeCodeAdapter,
         )
         self.assertIsInstance(
+            create_adapter(MatrixEntry(tool="codex", model="gpt-5.2")),
+            CodexAdapter,
+        )
+        self.assertIsInstance(
+            create_adapter(MatrixEntry(tool="codex-cli", model="gpt-5.2")),
+            CodexAdapter,
+        )
+        self.assertIsInstance(
             create_adapter(MatrixEntry(tool="custom", model="gpt-5.2", command_template="echo {model}")),
+            CommandTemplateAdapter,
+        )
+        self.assertIsInstance(
+            create_adapter(MatrixEntry(tool="custom", model="gpt-5.2", argv=("echo", "{model}"))),
             CommandTemplateAdapter,
         )
         with self.assertRaises(ValueError) as ctx:
             create_adapter(MatrixEntry(tool="unknown-cli", model="claude-opus-5-5"))
-        self.assertEqual(
-            str(ctx.exception),
-            "Unsupported tool 'unknown-cli'. Use 'antigravity', 'claude-code', or provide a command_template.",
-        )
+        self.assertIn("Unsupported tool 'unknown-cli'", str(ctx.exception))
 
     def test_benchmark_full_transcript_env_flag(self):
         adapter = CommandTemplateAdapter(

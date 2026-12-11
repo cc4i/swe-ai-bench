@@ -59,13 +59,44 @@ class TestRunnerAndReport(unittest.TestCase):
 
         claude = ClaudeCodeAdapter()
         c_cmd, c_env = claude.build_command_and_env(prompt="Fix bug", model="claude-opus-5-5")
-        self.assertEqual(c_cmd, ["claude", "-p", "Fix bug", "--dangerously-skip-permissions"])
+        self.assertEqual(
+            c_cmd,
+            [
+                "claude",
+                "-p",
+                "Fix bug",
+                "--model",
+                "claude-opus-5-5",
+                "--output-format",
+                "json",
+                "--dangerously-skip-permissions",
+            ],
+        )
         self.assertEqual(c_env["ANTHROPIC_MODEL"], "claude-opus-5-5")
         self.assertEqual(c_env["CLAUDE_MODEL"], "claude-opus-5-5")
 
+        from swe_ai_bench.adapters import CodexAdapter
+
+        codex = CodexAdapter()
+        x_cmd, _x_env = codex.build_command_and_env(prompt="- Fix bug", model="gpt-5.2")
+        self.assertEqual(
+            x_cmd,
+            [
+                "codex",
+                "exec",
+                "--json",
+                "--model",
+                "gpt-5.2",
+                "--sandbox",
+                "workspace-write",
+                "--",
+                "- Fix bug",
+            ],
+        )
+
         tmpl = CommandTemplateAdapter("codex exec --model {model} {prompt}")
         t_cmd, t_env = tmpl.build_command_and_env(prompt="Fix bug", model="gpt-5.2")
-        self.assertEqual(t_cmd, ["codex", "exec", "--model", "gpt-5.2", "Fix", "bug"])
+        self.assertEqual(t_cmd, ["codex", "exec", "--model", "gpt-5.2", "Fix bug"])
         self.assertEqual(t_env["BENCHMARK_MODEL"], "gpt-5.2")
         self.assertEqual(t_env["BENCHMARK_PROMPT"], "Fix bug")
 
@@ -718,13 +749,22 @@ class TestRunnerAndReport(unittest.TestCase):
             model="opus-5.5-high",
             command_template='python3 -c "print(\'ok\')"',
         )
-        with patch.object(orchestrator, "_run_command_in_worktree") as mock_cmd:
+        with (
+            patch.object(orchestrator, "_run_command_in_worktree") as mock_cmd,
+            patch.object(orchestrator, "_run_command_with_timeout") as mock_cmd_to,
+            patch.object(orchestrator, "_get_or_compute_baseline") as mock_base,
+        ):
             rec = orchestrator.evaluate_single_run(task=task, entry=entry)
         mock_cmd.assert_not_called()
+        mock_cmd_to.assert_not_called()
+        mock_base.assert_not_called()
         self.assertFalse(rec.correctness.pass_at_1)
+        self.assertEqual(rec.correctness.failure_reason, "patch_apply_failed")
         self.assertEqual(rec.correctness.tests_passed, 0)
         self.assertEqual(rec.correctness.tests_failed, 1)
         self.assertEqual(rec.correctness.verification_exit_code, 1)
+        verify_log = (self.tmp_dir / "bad_patch_out" / rec.meta.artifact_dir / "verify.log").read_text(encoding="utf-8")
+        self.assertTrue(bool(verify_log.strip()))
 
     def test_cli_mine_tasks_flags_summary_dry_run_and_fail_fast_exit_2(self):
         parser = build_parser()

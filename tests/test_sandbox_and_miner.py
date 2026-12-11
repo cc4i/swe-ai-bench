@@ -119,9 +119,18 @@ class TestSandboxAndMiner(unittest.TestCase):
         with WorktreeSandbox(self.repo_dir, task.base_commit) as sandbox:
             worktree_Location = sandbox.worktree_path
             self.assertTrue(worktree_Location.exists())
-            # In C1, pricing.py has the buggy implementation
+            # In C1, pricing.py has the buggy implementation and future commit C2 is unreachable
             content = (worktree_Location / "src" / "pricing.py").read_text(encoding="utf-8")
             self.assertIn("return price - pct", content)
+            git_env = _clean_git_env()
+            future_check = subprocess.run(
+                ["git", "show", self.c2_sha],
+                cwd=worktree_Location,
+                env=git_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(future_check.returncode, 0)
 
             # Simulate agent fixing src/pricing.py
             (worktree_Location / "src" / "pricing.py").write_text(

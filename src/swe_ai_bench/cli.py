@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+import re
 import shlex
 import sys
 
@@ -26,7 +28,68 @@ DEFAULT_MATRIX = [
     MatrixEntry(tool="claude-code", model="claude-opus-5-5"),
 ]
 
-_ALLOWED_MATRIX_KEYS = frozenset({"tool", "model", "command_template", "env"})
+_ALLOWED_MATRIX_KEYS = frozenset(
+    {
+        "id",
+        "label",
+        "canonical_model",
+        "tool",
+        "model",
+        "command_template",
+        "argv",
+        "env",
+        "timeout_seconds",
+        "pricing",
+    }
+)
+_ALLOWED_PRICING_KEYS = frozenset({"input", "output", "cache_read", "cache_write"})
+_MATRIX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _validate_pricing_object(raw_obj: object, context: str) -> dict[str, float]:
+    if not isinstance(raw_obj, dict):
+        raise ValueError(f"{context} must be a JSON object.")
+    unknown_keys = set(raw_obj.keys()) - _ALLOWED_PRICING_KEYS
+    if unknown_keys:
+        raise ValueError(f"{context} contains unsupported keys: {sorted(unknown_keys)}")
+    if "input" not in raw_obj or "output" not in raw_obj:
+        raise ValueError(f"{context} requires both 'input' and 'output' USD/1M token rates.")
+    validated: dict[str, float] = {}
+    for key, value in raw_obj.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{context} key '{key}' must be a finite non-negative number.")
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"{context} key '{key}' must be a finite non-negative number.")
+        validated[key] = fval
+    return validated
+
+
+def _load_pricing_file(pricing_path: Path | None) -> dict[str, dict[str, float]] | None:
+    if pricing_path is None:
+        return None
+    if not pricing_path.is_file():
+        raise FileNotFoundError(f"Pricing config file not found: {pricing_path}")
+    try:
+        raw = json.loads(pricing_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in pricing config {pricing_path}: {exc}") from exc
+    if not isinstance(raw, dict) or len(raw) == 0:
+        raise ValueError(f"Pricing config {pricing_path} must be a non-empty JSON object.")
+    catalog: dict[str, dict[str, float]] = {}
+    for model_key, rate_obj in raw.items():
+        if not isinstance(model_key, str) or not model_key.strip() or len(model_key.strip()) > 128:
+            raise ValueError(
+                f"Pricing config {pricing_path} has invalid model key {model_key!r} (must be 1..128 chars)."
+            )
+        norm_key = model_key.strip()
+        if norm_key in catalog:
+            raise ValueError(f"Pricing config {pricing_path} contains duplicate model key '{norm_key}'.")
+        catalog[norm_key] = _validate_pricing_object(
+            rate_obj,
+            f"Pricing entry '{norm_key}' in {pricing_path}",
+        )
+    return catalog
 
 
 def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
@@ -41,6 +104,7 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
     if not isinstance(raw, list) or len(raw) == 0:
         raise ValueError(f"Matrix config {matrix_path} must be a non-empty JSON array.")
     entries: list[MatrixEntry] = []
+    seen_config_ids: set[str] = set()
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"Matrix entry #{idx} in {matrix_path} must be a JSON object.")
@@ -51,17 +115,110 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
             )
         tool = item.get("tool")
         model = item.get("model")
-        if not isinstance(tool, str) or not tool.strip():
-            raise ValueError(f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'tool'.")
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError(f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'model'.")
+        if not isinstance(tool, str) or not tool.strip() or len(tool.strip()) > 64:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'tool' (1..64 chars)."
+            )
+        if not isinstance(model, str) or not model.strip() or len(model.strip()) > 128:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'model' (1..128 chars)."
+            )
+
+        entry_id = item.get("id")
+        if entry_id is not None:
+            if (
+                not isinstance(entry_id, str)
+                or not _MATRIX_ID_RE.fullmatch(entry_id)
+                or entry_id in (".", "..")
+                or ".." in entry_id
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'id' "
+                    "(must match ^[A-Za-z0-9._:-]{1,128}$ and must not contain '..')."
+                )
+
+        label = item.get("label")
+        if label is not None:
+            if not isinstance(label, str) or not label.strip() or len(label.strip()) > 160:
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'label' (must be 1..160 chars)."
+                )
+            label = label.strip()
+
+        canonical_model = item.get("canonical_model")
+        if canonical_model is not None:
+            if (
+                not isinstance(canonical_model, str)
+                or not canonical_model.strip()
+                or len(canonical_model.strip()) > 128
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'canonical_model' "
+                    "(must be 1..128 chars)."
+                )
+            canonical_model = canonical_model.strip()
+
         cmd_tmpl = item.get("command_template")
         if cmd_tmpl is not None:
             if not isinstance(cmd_tmpl, str) or not cmd_tmpl.strip():
                 raise ValueError(
-                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' (must be null or non-empty string)."
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' "
+                    "(must be null or non-empty string)."
                 )
             cmd_tmpl = cmd_tmpl.strip()
+            try:
+                cmd_tokens = shlex.split(cmd_tmpl)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' syntax: {exc}"
+                ) from exc
+            if not cmd_tokens or not cmd_tokens[0].strip():
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has empty executable in 'command_template'."
+                )
+
+        argv_tuple: tuple[str, ...] | None = None
+        if "argv" in item and item["argv"] is not None:
+            raw_argv = item["argv"]
+            if (
+                not isinstance(raw_argv, list)
+                or len(raw_argv) == 0
+                or any(not isinstance(tok, str) for tok in raw_argv)
+                or not raw_argv[0].strip()
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'argv' "
+                    "(must be a non-empty array of strings with non-empty executable)."
+                )
+            argv_tuple = tuple(raw_argv)
+
+        if cmd_tmpl is not None and argv_tuple is not None:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} cannot set both 'command_template' and 'argv'."
+            )
+
+        timeout_seconds: int | None = None
+        if "timeout_seconds" in item and item["timeout_seconds"] is not None:
+            raw_timeout = item["timeout_seconds"]
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, int)
+                or raw_timeout < 1
+                or raw_timeout > 86400
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'timeout_seconds' "
+                    "(must be an integer between 1 and 86400)."
+                )
+            timeout_seconds = raw_timeout
+
+        pricing_override: dict[str, float] | None = None
+        if "pricing" in item and item["pricing"] is not None:
+            pricing_override = _validate_pricing_object(
+                item["pricing"],
+                f"Matrix entry #{idx} 'pricing' in {matrix_path}",
+            )
+
         if "env" in item:
             raw_env = item["env"]
             if not isinstance(raw_env, dict) or any(
@@ -73,14 +230,26 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
             env_map = dict(raw_env)
         else:
             env_map = {}
-        entries.append(
-            MatrixEntry(
-                tool=tool.strip(),
-                model=model.strip(),
-                command_template=cmd_tmpl,
-                env=env_map,
-            )
+
+        entry = MatrixEntry(
+            tool=tool.strip(),
+            model=model.strip(),
+            command_template=cmd_tmpl,
+            env=env_map,
+            id=entry_id,
+            label=label,
+            canonical_model=canonical_model,
+            argv=argv_tuple,
+            timeout_seconds=timeout_seconds,
+            pricing=pricing_override,
         )
+        if entry.config_id in seen_config_ids:
+            raise ValueError(
+                f"Matrix config {matrix_path} contains duplicate config_id '{entry.config_id}'. "
+                "Specify unique 'id' values for distinct A/B entries."
+            )
+        seen_config_ids.add(entry.config_id)
+        entries.append(entry)
     return entries
 
 
@@ -218,7 +387,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification test command to run in worktree",
     )
     p_run.add_argument("--lint-cmd", default=None, help="Optional linter command")
-    p_run.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds")
+    p_run.add_argument("--timeout", type=int, default=600, help="Per-run timeout in seconds (1..86400)")
+    p_run.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of independent trials per (task, config) (1..100)",
+    )
+    p_run.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum parallel worker threads executing independent runs (1..64)",
+    )
+    p_run.add_argument(
+        "--pricing",
+        type=Path,
+        default=None,
+        help="Optional JSON pricing catalog file (USD per 1M tokens)",
+    )
+    p_run.add_argument(
+        "--sandbox-isolation",
+        choices=("hooks", "full", "none"),
+        default="hooks",
+        help="Neutralize target-repo agent controls during execution (restored before verify): hooks (default), full, or none",
+    )
 
     # 4. report
     p_rep = sub.add_parser("report", help="Regenerate Markdown & HTML reports from results.jsonl")
@@ -444,6 +637,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "run":
         try:
             matrix = _load_matrix_file(args.matrix)
+            pricing_overrides = _load_pricing_file(args.pricing)
+            if args.timeout < 1 or args.timeout > 86400:
+                raise ValueError("--timeout must be an integer between 1 and 86400.")
+            if args.repeats < 1 or args.repeats > 100:
+                raise ValueError("--repeats must be an integer between 1 and 100.")
+            if args.concurrency < 1 or args.concurrency > 64:
+                raise ValueError("--concurrency must be an integer between 1 and 64.")
+            try:
+                test_cmd = shlex.split(args.test_cmd)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --test-cmd syntax: {exc}") from exc
+            if not test_cmd or not test_cmd[0].strip():
+                raise ValueError("--test-cmd must be a non-empty command.")
+            lint_cmd: list[str] | None = None
+            if args.lint_cmd is not None:
+                try:
+                    lint_cmd = shlex.split(args.lint_cmd)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid --lint-cmd syntax: {exc}") from exc
+                if not lint_cmd or not lint_cmd[0].strip():
+                    raise ValueError("--lint-cmd must be a non-empty command when provided.")
         except (FileNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -456,10 +670,14 @@ def main(argv: list[str] | None = None) -> int:
             tasks=tasks,
             matrix=matrix,
             output_dir=args.output_dir,
-            test_cmd=shlex.split(args.test_cmd),
-            lint_cmd=shlex.split(args.lint_cmd) if args.lint_cmd else None,
+            test_cmd=test_cmd,
+            lint_cmd=lint_cmd,
             timeout_seconds=args.timeout,
             tasks_dir=args.tasks_dir,
+            repeats=args.repeats,
+            concurrency=args.concurrency,
+            pricing_overrides=pricing_overrides,
+            sandbox_isolation=args.sandbox_isolation,
         )
         records = orchestrator.run_all()
         print(

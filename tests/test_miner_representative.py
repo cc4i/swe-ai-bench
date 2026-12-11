@@ -97,6 +97,88 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
+    def test_a1_interface_hint_requires_params_mentioned_and_stat_lines_are_stripped(self):
+        from swe_ai_bench.miner import _strip_verification_stat_lines
+
+        # A1-10 unit: verification-stat lines dropped, prose kept, blank runs collapsed
+        body = (
+            "Both backends now share one policy.\n"
+            "\n"
+            "Backend suite 5727 passed / 36 skipped / 1 xfailed, ratchet 865/865, ruff clean.\n"
+            "\n"
+            "\n"
+            "An explicit cutoff is honoured on either scale.\n"
+            "mypy clean, 12 tests passed.\n"
+        )
+        self.assertEqual(
+            _strip_verification_stat_lines(body),
+            "Both backends now share one policy.\n\nAn explicit cutoff is honoured on either scale.",
+        )
+
+        # A1-9 + A1-10 end-to-end: name mentioned without parameters keeps the full signature hint
+        sha = _commit_files(
+            self.repo_dir,
+            {
+                "src/billing/policy.py": (
+                    "def resolve_cutoff(*, comparable: bool, requested: float | None, configured_default: float) -> float:\n"
+                    "    if requested is not None:\n"
+                    "        return requested\n"
+                    "    return configured_default if comparable else 0.0\n"
+                ),
+                "tests/test_policy.py": (
+                    "import unittest\n"
+                    "from src.billing.policy import resolve_cutoff\n\n"
+                    "class TestPolicy(unittest.TestCase):\n"
+                    "    def test_default(self):\n"
+                    "        self.assertEqual(resolve_cutoff(comparable=True, requested=None, configured_default=0.05), 0.05)\n"
+                ),
+            },
+            "refactor(billing): one cutoff policy\n\n"
+            "resolve_cutoff() is one branch on comparability.\n\n"
+            "Backend suite 5727 passed / 36 skipped / 1 xfailed, ratchet 865/865, ruff clean.",
+            timestamp=1700009000,
+        )
+        summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
+            output_dir=self.tmp_dir / "a1_hints",
+            config=MineConfig(max_tasks=5, strategy="recent", rev_range=f"{sha}^..{sha}"),
+        )
+        self.assertEqual(len(summary.selected_tasks), 1)
+        prompt = summary.selected_tasks[0].prompt
+        self.assertIn("## Expected Interface", prompt)
+        self.assertIn(
+            "def resolve_cutoff(*, comparable: bool, requested: float | None, configured_default: float) -> float",
+            prompt,
+        )
+        self.assertIn("resolve_cutoff() is one branch on comparability.", prompt)
+        self.assertNotIn("5727 passed", prompt)
+        self.assertNotIn("ratchet", prompt)
+
+        # Name AND every parameter mentioned -> hint suppressed (no redundant leakage)
+        sha_full = _commit_files(
+            self.repo_dir,
+            {
+                "src/billing/rounding.py": (
+                    "def round_cents(amount: float, places: int) -> float:\n"
+                    "    return round(amount, places)\n"
+                ),
+                "tests/test_rounding.py": (
+                    "import unittest\n"
+                    "from src.billing.rounding import round_cents\n\n"
+                    "class TestRounding(unittest.TestCase):\n"
+                    "    def test_round(self):\n"
+                    "        self.assertEqual(round_cents(1.234, 2), 1.23)\n"
+                ),
+            },
+            "feat(billing): add round_cents(amount, places)",
+            timestamp=1700009100,
+        )
+        s_full = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
+            output_dir=self.tmp_dir / "a1_hints_full",
+            config=MineConfig(max_tasks=5, strategy="recent", rev_range=f"{sha_full}^..{sha_full}"),
+        )
+        self.assertEqual(len(s_full.selected_tasks), 1)
+        self.assertNotIn("## Expected Interface", s_full.selected_tasks[0].prompt)
+
     def test_validate_mine_config_checks_all_bounds_enums_refs_and_hook_env(self):
         # Valid default config under inherited GIT_* hook env vars
         with patch.dict(os.environ, {"GIT_DIR": ".git", "GIT_INDEX_FILE": ".git/index"}, clear=False):
@@ -1048,7 +1130,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             by_sha[jest_sha].test_cmd,
             ["npm", "--prefix", "web_jest", "exec", "--", "jest", "src/math.test.ts"],
         )
-        self.assertEqual(by_sha[go_sha].test_cmd, ["go", "test", "./pkg/auth"])
+        self.assertEqual(by_sha[go_sha].test_cmd, ["go", "test", "-v", "./pkg/auth"])
         self.assertEqual(by_sha[rust_sha].test_cmd, ["cargo", "test"])
 
         # include_paths + exclude_paths + languages: backend/** must reject other/backend and excluded test_support fixture
@@ -1438,6 +1520,115 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             )
             got = _infer_test_cmd(self.repo_dir, sha_js, ["src/a.test.ts"], {"src/a.test.ts": "A"}, git_env)
             self.assertEqual(got, expected_cmd)
+
+    def test_a2_go_verbose_merge_dedup_and_zero_body_sparse(self) -> None:
+        # 1. 2-commit PR (code+tests commit followed by docs commit) merged via --no-ff:
+        #    merge_sha's second parent is the docs commit (not branch_sha), so seen_diff_fingerprints
+        #    must deduplicate merge_sha against branch_sha.
+        _git(self.repo_dir, "checkout", "-b", "feat/go-pr")
+        long_subject = (
+            "fix(cli): wire query session flag, health check flag, confirm flag, and drop unused buffer"
+        )
+        self.assertGreaterEqual(len(long_subject), 80)
+        branch_sha = _commit_files(
+            self.repo_dir,
+            {
+                "pkg/cli/flags.go": "package cli\nfunc ParseFlag(v string) bool { return v != \"\" }\n",
+                "pkg/cli/flags_test.go": (
+                    "package cli\nimport \"testing\"\n"
+                    "func TestParseFlag(t *testing.T) { if !ParseFlag(\"x\") { t.Fatal(\"bad\") } }\n"
+                ),
+            },
+            long_subject,
+            timestamp=1700009000,
+        )
+        _commit_files(
+            self.repo_dir,
+            {"docs/pr_note.md": "# PR note\n"},
+            "docs: record PR note",
+            timestamp=1700009010,
+        )
+        _git(self.repo_dir, "checkout", "main")
+        _git(
+            self.repo_dir,
+            "merge",
+            "--no-ff",
+            "feat/go-pr",
+            "-m",
+            "Merge pull request #99 from org/feat/go-pr",
+        )
+        merge_sha = _git(self.repo_dir, "rev-parse", "HEAD")
+        self.assertNotEqual(branch_sha, merge_sha)
+
+        out_dir = self.tmp_dir / "a2_mine_out"
+        summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
+            out_dir,
+            config=MineConfig(
+                max_tasks=10,
+                rev_range=f"{self.base_sha}..{merge_sha}",
+                history_mode="auto",
+                auto_test_cmd=True,
+            ),
+        )
+        go_items = [
+            (t, m)
+            for t, m in zip(summary.selected_tasks, summary.selected_summaries)
+            if m.commit_sha in (branch_sha, merge_sha)
+        ]
+        # Must NOT duplicate the PR merge commit alongside the branch commit
+        self.assertEqual(len(go_items), 1)
+        go_task, go_meta = go_items[0]
+        self.assertEqual(go_task.test_cmd, ["go", "test", "-v", "./pkg/cli"])
+        # Zero-body commit flagged sparse_commit_message even when subject >= 80 chars
+        self.assertIn("sparse_commit_message", go_meta.warnings)
+
+        # 2. Single-commit PR merged via --no-ff: incremental 2nd mine-tasks run into the same
+        #    output_dir (overwrite=False) must NOT re-mine the already-mined PR via its merge commit.
+        _git(self.repo_dir, "checkout", "-b", "feat/go-pr2")
+        branch2_sha = _commit_files(
+            self.repo_dir,
+            {
+                "pkg/net/dial.go": "package net\nfunc Dial(h string) bool { return h != \"\" }\n",
+                "pkg/net/dial_test.go": (
+                    "package net\nimport \"testing\"\n"
+                    "func TestDial(t *testing.T) { if !Dial(\"localhost\") { t.Fatal(\"bad\") } }\n"
+                ),
+            },
+            "feat(net): add dial helper\n\nAdds Dial helper for target connectivity checks.",
+            timestamp=1700009100,
+        )
+        _git(self.repo_dir, "checkout", "main")
+        _git(
+            self.repo_dir,
+            "merge",
+            "--no-ff",
+            "feat/go-pr2",
+            "-m",
+            "Merge pull request #100 from org/feat/go-pr2",
+        )
+        merge2_sha = _git(self.repo_dir, "rev-parse", "HEAD")
+
+        inc_dir = self.tmp_dir / "a2_inc_out"
+        s1 = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
+            inc_dir,
+            config=MineConfig(
+                max_tasks=10,
+                rev_range=f"{merge_sha}..{merge2_sha}",
+                history_mode="auto",
+                auto_test_cmd=True,
+            ),
+        )
+        self.assertEqual([m.commit_sha for m in s1.selected_summaries], [branch2_sha])
+        s2 = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
+            inc_dir,
+            config=MineConfig(
+                max_tasks=10,
+                rev_range=f"{merge_sha}..{merge2_sha}",
+                history_mode="auto",
+                auto_test_cmd=True,
+            ),
+        )
+        self.assertEqual(s2.selected_tasks, [])
 
 
 if __name__ == "__main__":
