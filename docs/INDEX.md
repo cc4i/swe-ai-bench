@@ -17,6 +17,22 @@ Legacy numbered milestones (`000`-`012`) are tracked in `docs/plans/00-ROADMAP.m
 
 No design spec (`parent: none`).
 
+## benchmark-matrix-hardening
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-10-benchmark-matrix-hardening-intent.md](intent/2026-12-10-benchmark-matrix-hardening-intent.md) | intent | accepted | - |
+| [2026-12-10-benchmark-matrix-hardening-design.md](specs/2026-12-10-benchmark-matrix-hardening-design.md) | spec | approved | - |
+| [2026-12-10-benchmark-matrix-hardening-plan.md](plans/2026-12-10-benchmark-matrix-hardening-plan.md) | plan | shipped | 23841ec |
+
+## prompt-quality-synthesis-and-readiness
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-11-prompt-quality-synthesis-and-readiness-intent.md](intent/2026-12-11-prompt-quality-synthesis-and-readiness-intent.md) | intent | accepted | - |
+| [2026-12-11-prompt-quality-synthesis-and-readiness-design.md](specs/2026-12-11-prompt-quality-synthesis-and-readiness-design.md) | spec | approved | - |
+| [2026-12-11-prompt-quality-synthesis-and-readiness-plan.md](plans/2026-12-11-prompt-quality-synthesis-and-readiness-plan.md) | plan | shipped | c02f9cc |
+
 ## public-release-hardening
 
 | Artifact | Kind | Status | Shipped |
@@ -32,6 +48,14 @@ No design spec (`parent: none`).
 | [2026-12-10-quickstart-antigravity-reliability-intent.md](intent/2026-12-10-quickstart-antigravity-reliability-intent.md) | intent | accepted | - |
 | [2026-12-10-quickstart-antigravity-reliability-design.md](specs/2026-12-10-quickstart-antigravity-reliability-design.md) | spec | approved | - |
 | [2026-12-10-quickstart-antigravity-reliability-plan.md](plans/2026-12-10-quickstart-antigravity-reliability-plan.md) | plan | shipped | 5402334 |
+
+## report-progressive-disclosure-and-expanded-metrics
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-intent.md](intent/2026-12-11-report-progressive-disclosure-and-expanded-metrics-intent.md) | intent | accepted | - |
+| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md](specs/2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md) | spec | approved | - |
+| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-plan.md](plans/2026-12-11-report-progressive-disclosure-and-expanded-metrics-plan.md) | plan | shipped | c02f9cc |
 
 ## representative-task-mining
 

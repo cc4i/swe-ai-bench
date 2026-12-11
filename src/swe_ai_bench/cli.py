@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+import re
 import shlex
 import sys
 
@@ -13,9 +15,18 @@ from swe_ai_bench.miner import (
     MineConfig,
     MiningSummary,
     TaskLoader,
+    assess_suite_readiness,
+    format_readiness_warning,
     init_task_scaffold,
 )
 from swe_ai_bench.models import MatrixEntry
+from swe_ai_bench.refiner import (
+    DEFAULT_REFINE_MODEL,
+    DEFAULT_REFINE_TOOL,
+    RefineConfig,
+    RefineSummary,
+    TaskPromptRefiner,
+)
 from swe_ai_bench.report import generate_reports, load_records_from_jsonl, load_task_catalog
 from swe_ai_bench.runner import BenchmarkOrchestrator
 
@@ -26,7 +37,68 @@ DEFAULT_MATRIX = [
     MatrixEntry(tool="claude-code", model="claude-opus-5-5"),
 ]
 
-_ALLOWED_MATRIX_KEYS = frozenset({"tool", "model", "command_template", "env"})
+_ALLOWED_MATRIX_KEYS = frozenset(
+    {
+        "id",
+        "label",
+        "canonical_model",
+        "tool",
+        "model",
+        "command_template",
+        "argv",
+        "env",
+        "timeout_seconds",
+        "pricing",
+    }
+)
+_ALLOWED_PRICING_KEYS = frozenset({"input", "output", "cache_read", "cache_write"})
+_MATRIX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _validate_pricing_object(raw_obj: object, context: str) -> dict[str, float]:
+    if not isinstance(raw_obj, dict):
+        raise ValueError(f"{context} must be a JSON object.")
+    unknown_keys = set(raw_obj.keys()) - _ALLOWED_PRICING_KEYS
+    if unknown_keys:
+        raise ValueError(f"{context} contains unsupported keys: {sorted(unknown_keys)}")
+    if "input" not in raw_obj or "output" not in raw_obj:
+        raise ValueError(f"{context} requires both 'input' and 'output' USD/1M token rates.")
+    validated: dict[str, float] = {}
+    for key, value in raw_obj.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{context} key '{key}' must be a finite non-negative number.")
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"{context} key '{key}' must be a finite non-negative number.")
+        validated[key] = fval
+    return validated
+
+
+def _load_pricing_file(pricing_path: Path | None) -> dict[str, dict[str, float]] | None:
+    if pricing_path is None:
+        return None
+    if not pricing_path.is_file():
+        raise FileNotFoundError(f"Pricing config file not found: {pricing_path}")
+    try:
+        raw = json.loads(pricing_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in pricing config {pricing_path}: {exc}") from exc
+    if not isinstance(raw, dict) or len(raw) == 0:
+        raise ValueError(f"Pricing config {pricing_path} must be a non-empty JSON object.")
+    catalog: dict[str, dict[str, float]] = {}
+    for model_key, rate_obj in raw.items():
+        if not isinstance(model_key, str) or not model_key.strip() or len(model_key.strip()) > 128:
+            raise ValueError(
+                f"Pricing config {pricing_path} has invalid model key {model_key!r} (must be 1..128 chars)."
+            )
+        norm_key = model_key.strip()
+        if norm_key in catalog:
+            raise ValueError(f"Pricing config {pricing_path} contains duplicate model key '{norm_key}'.")
+        catalog[norm_key] = _validate_pricing_object(
+            rate_obj,
+            f"Pricing entry '{norm_key}' in {pricing_path}",
+        )
+    return catalog
 
 
 def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
@@ -41,6 +113,7 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
     if not isinstance(raw, list) or len(raw) == 0:
         raise ValueError(f"Matrix config {matrix_path} must be a non-empty JSON array.")
     entries: list[MatrixEntry] = []
+    seen_config_ids: set[str] = set()
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"Matrix entry #{idx} in {matrix_path} must be a JSON object.")
@@ -51,17 +124,110 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
             )
         tool = item.get("tool")
         model = item.get("model")
-        if not isinstance(tool, str) or not tool.strip():
-            raise ValueError(f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'tool'.")
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError(f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'model'.")
+        if not isinstance(tool, str) or not tool.strip() or len(tool.strip()) > 64:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'tool' (1..64 chars)."
+            )
+        if not isinstance(model, str) or not model.strip() or len(model.strip()) > 128:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} requires a non-empty string 'model' (1..128 chars)."
+            )
+
+        entry_id = item.get("id")
+        if entry_id is not None:
+            if (
+                not isinstance(entry_id, str)
+                or not _MATRIX_ID_RE.fullmatch(entry_id)
+                or entry_id in (".", "..")
+                or ".." in entry_id
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'id' "
+                    "(must match ^[A-Za-z0-9._:-]{1,128}$ and must not contain '..')."
+                )
+
+        label = item.get("label")
+        if label is not None:
+            if not isinstance(label, str) or not label.strip() or len(label.strip()) > 160:
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'label' (must be 1..160 chars)."
+                )
+            label = label.strip()
+
+        canonical_model = item.get("canonical_model")
+        if canonical_model is not None:
+            if (
+                not isinstance(canonical_model, str)
+                or not canonical_model.strip()
+                or len(canonical_model.strip()) > 128
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'canonical_model' "
+                    "(must be 1..128 chars)."
+                )
+            canonical_model = canonical_model.strip()
+
         cmd_tmpl = item.get("command_template")
         if cmd_tmpl is not None:
             if not isinstance(cmd_tmpl, str) or not cmd_tmpl.strip():
                 raise ValueError(
-                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' (must be null or non-empty string)."
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' "
+                    "(must be null or non-empty string)."
                 )
             cmd_tmpl = cmd_tmpl.strip()
+            try:
+                cmd_tokens = shlex.split(cmd_tmpl)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'command_template' syntax: {exc}"
+                ) from exc
+            if not cmd_tokens or not cmd_tokens[0].strip():
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has empty executable in 'command_template'."
+                )
+
+        argv_tuple: tuple[str, ...] | None = None
+        if "argv" in item and item["argv"] is not None:
+            raw_argv = item["argv"]
+            if (
+                not isinstance(raw_argv, list)
+                or len(raw_argv) == 0
+                or any(not isinstance(tok, str) for tok in raw_argv)
+                or not raw_argv[0].strip()
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'argv' "
+                    "(must be a non-empty array of strings with non-empty executable)."
+                )
+            argv_tuple = tuple(raw_argv)
+
+        if cmd_tmpl is not None and argv_tuple is not None:
+            raise ValueError(
+                f"Matrix entry #{idx} in {matrix_path} cannot set both 'command_template' and 'argv'."
+            )
+
+        timeout_seconds: int | None = None
+        if "timeout_seconds" in item and item["timeout_seconds"] is not None:
+            raw_timeout = item["timeout_seconds"]
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, int)
+                or raw_timeout < 1
+                or raw_timeout > 86400
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'timeout_seconds' "
+                    "(must be an integer between 1 and 86400)."
+                )
+            timeout_seconds = raw_timeout
+
+        pricing_override: dict[str, float] | None = None
+        if "pricing" in item and item["pricing"] is not None:
+            pricing_override = _validate_pricing_object(
+                item["pricing"],
+                f"Matrix entry #{idx} 'pricing' in {matrix_path}",
+            )
+
         if "env" in item:
             raw_env = item["env"]
             if not isinstance(raw_env, dict) or any(
@@ -73,14 +239,26 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
             env_map = dict(raw_env)
         else:
             env_map = {}
-        entries.append(
-            MatrixEntry(
-                tool=tool.strip(),
-                model=model.strip(),
-                command_template=cmd_tmpl,
-                env=env_map,
-            )
+
+        entry = MatrixEntry(
+            tool=tool.strip(),
+            model=model.strip(),
+            command_template=cmd_tmpl,
+            env=env_map,
+            id=entry_id,
+            label=label,
+            canonical_model=canonical_model,
+            argv=argv_tuple,
+            timeout_seconds=timeout_seconds,
+            pricing=pricing_override,
         )
+        if entry.config_id in seen_config_ids:
+            raise ValueError(
+                f"Matrix config {matrix_path} contains duplicate config_id '{entry.config_id}'. "
+                "Specify unique 'id' values for distinct A/B entries."
+            )
+        seen_config_ids.add(entry.config_id)
+        entries.append(entry)
     return entries
 
 
@@ -202,6 +380,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Overwrite previously mined SHA folders starting from TASK-001 (preserves manual folders)",
     )
+    p_mine.add_argument(
+        "--require-ready",
+        action="store_true",
+        default=False,
+        help="Exclude commits whose mined prompt is classified as needs_review",
+    )
 
     # 3. run
     p_run = sub.add_parser(
@@ -218,7 +402,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification test command to run in worktree",
     )
     p_run.add_argument("--lint-cmd", default=None, help="Optional linter command")
-    p_run.add_argument("--timeout", type=int, default=300, help="Per-run timeout in seconds")
+    p_run.add_argument("--timeout", type=int, default=600, help="Per-run timeout in seconds (1..86400)")
+    p_run.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of independent trials per (task, config) (1..100)",
+    )
+    p_run.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum parallel worker threads executing independent runs (1..64)",
+    )
+    p_run.add_argument(
+        "--pricing",
+        type=Path,
+        default=None,
+        help="Optional JSON pricing catalog file (USD per 1M tokens)",
+    )
+    p_run.add_argument(
+        "--sandbox-isolation",
+        choices=("hooks", "full", "none"),
+        default="hooks",
+        help="Neutralize target-repo agent controls during execution (restored before verify): hooks (default), full, or none",
+    )
+    p_run.add_argument(
+        "--strict-tasks",
+        action="store_true",
+        default=False,
+        help="Fail fast (exit 2) before execution if any task has prompt_quality == 'needs_review'",
+    )
 
     # 4. report
     p_rep = sub.add_parser("report", help="Regenerate Markdown & HTML reports from results.jsonl")
@@ -256,6 +470,70 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Print full untruncated thinking and output blocks",
+    )
+
+    # 6. refine-tasks
+    p_ref = sub.add_parser(
+        "refine-tasks",
+        help="Synthesize issue-style prompts for mined tasks inside an isolated empty directory",
+    )
+    p_ref.add_argument("--tasks-dir", type=Path, default=Path(".evals/tasks"), help="Tasks directory")
+    p_ref.add_argument(
+        "--tool",
+        default=DEFAULT_REFINE_TOOL,
+        help=f"Coding agent adapter tool name (default: {DEFAULT_REFINE_TOOL})",
+    )
+    p_ref.add_argument(
+        "--model",
+        default=DEFAULT_REFINE_MODEL,
+        help=f"Model name for prompt synthesis (default: {DEFAULT_REFINE_MODEL}; explicit empty string fails unless --dry-run)",
+    )
+    p_ref.add_argument(
+        "--command-template",
+        default=None,
+        help="Optional command template string for custom/template adapters (mutually exclusive with --argv)",
+    )
+    p_ref.add_argument(
+        "--argv",
+        action="append",
+        default=None,
+        help="Repeatable argv token for custom/template adapters (mutually exclusive with --command-template)",
+    )
+    p_ref.add_argument(
+        "--only-needs-review",
+        action="store_true",
+        default=False,
+        help="Only refine tasks whose meta.json prompt_quality is 'needs_review'",
+    )
+    p_ref.add_argument(
+        "--task-id",
+        action="append",
+        default=[],
+        help="Repeatable task folder ID to target (defaults to all task directories)",
+    )
+    p_ref.add_argument(
+        "--timeout",
+        type=int,
+        default=180,
+        help="Per-attempt synthesizer timeout in seconds (1..86400)",
+    )
+    p_ref.add_argument(
+        "--max-retries",
+        type=int,
+        default=1,
+        help="Maximum verification-feedback retries after attempt 1 (0..3)",
+    )
+    p_ref.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Validate configuration and preview target tasks without calling any adapter or modifying files",
+    )
+    p_ref.add_argument(
+        "--fail-on-error",
+        action="store_true",
+        default=False,
+        help="Exit 1 if any attempted task fails (even when other tasks succeed)",
     )
 
     return parser
@@ -375,12 +653,12 @@ def _format_mining_summary(
             f"(scanned {summary.scanned_commits} commits)"
         )
     if summary.selected_summaries:
-        lines.append("Task ID | SHA | Category | Difficulty | Files/LOC | Verified | Warnings")
+        lines.append("Task ID | SHA | Category | Difficulty | Files/LOC | Verified | Quality | Warnings")
         for item in summary.selected_summaries:
             warn_str = ", ".join(item.warnings) if item.warnings else "-"
             lines.append(
                 f"  {item.task_id} | {item.commit_sha[:7]} | {item.category} | {item.difficulty} | "
-                f"{item.src_files_count}f/{item.src_lines}L | {item.verified} | {warn_str}"
+                f"{item.src_files_count}f/{item.src_lines}L | {item.verified} | {item.prompt_quality} | {warn_str}"
             )
     nonzero_rejects = sorted(
         ((reason, count) for reason, count in summary.rejection_counts.items() if count > 0),
@@ -390,6 +668,36 @@ def _format_mining_summary(
         lines.append("Rejections:")
         for reason, count in nonzero_rejects:
             lines.append(f"  - {reason}: {count}")
+    return "\n".join(lines)
+
+
+def _format_refine_summary(summary: RefineSummary, dry_run: bool) -> str:
+    lines: list[str] = []
+    model_display = summary.model or "(dry-run)"
+    if dry_run:
+        dry_count = sum(1 for item in summary.results if item.status == "dry_run")
+        lines.append(
+            f"[DRY RUN] Targeted {len(summary.results)} task(s) in {summary.tasks_dir} "
+            f"(tool={summary.tool}, model={model_display}; dry_run={dry_count}, "
+            f"refined={summary.refined_count}, skipped={summary.skipped_count}, failed={summary.failed_count})"
+        )
+    else:
+        lines.append(
+            f"Refined tasks in {summary.tasks_dir} (tool={summary.tool}, model={model_display}): "
+            f"refined={summary.refined_count}, skipped={summary.skipped_count}, failed={summary.failed_count}"
+        )
+    if summary.results:
+        lines.append("Task ID | Status | Attempts | Quality | Notes")
+        for item in summary.results:
+            notes_parts: list[str] = []
+            if item.error:
+                notes_parts.append(item.error)
+            if item.violations:
+                notes_parts.append("; ".join(item.violations))
+            notes = " | ".join(notes_parts) if notes_parts else "-"
+            lines.append(
+                f"  {item.task_id} | {item.status} | {item.attempts} | {item.prompt_quality} | {notes}"
+            )
     return "\n".join(lines)
 
 
@@ -432,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_timeout=args.verify_timeout,
                 dry_run=args.dry_run,
                 overwrite=args.overwrite,
+                require_ready=args.require_ready,
             )
             miner = GitTaskMiner(args.repo)
             summary = miner.mine_tasks_with_summary(output_dir=args.output, config=cfg)
@@ -444,6 +753,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "run":
         try:
             matrix = _load_matrix_file(args.matrix)
+            pricing_overrides = _load_pricing_file(args.pricing)
+            if args.timeout < 1 or args.timeout > 86400:
+                raise ValueError("--timeout must be an integer between 1 and 86400.")
+            if args.repeats < 1 or args.repeats > 100:
+                raise ValueError("--repeats must be an integer between 1 and 100.")
+            if args.concurrency < 1 or args.concurrency > 64:
+                raise ValueError("--concurrency must be an integer between 1 and 64.")
+            try:
+                test_cmd = shlex.split(args.test_cmd)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --test-cmd syntax: {exc}") from exc
+            if not test_cmd or not test_cmd[0].strip():
+                raise ValueError("--test-cmd must be a non-empty command.")
+            lint_cmd: list[str] | None = None
+            if args.lint_cmd is not None:
+                try:
+                    lint_cmd = shlex.split(args.lint_cmd)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid --lint-cmd syntax: {exc}") from exc
+                if not lint_cmd or not lint_cmd[0].strip():
+                    raise ValueError("--lint-cmd must be a non-empty command when provided.")
         except (FileNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -451,16 +781,32 @@ def main(argv: list[str] | None = None) -> int:
         if not tasks:
             print(f"No tasks found in {args.tasks_dir}. Mining tasks from {args.repo} automatically...")
             tasks = GitTaskMiner(args.repo).mine_tasks(output_dir=args.tasks_dir, max_tasks=5)
-        orchestrator = BenchmarkOrchestrator(
-            repo_path=args.repo,
-            tasks=tasks,
-            matrix=matrix,
-            output_dir=args.output_dir,
-            test_cmd=shlex.split(args.test_cmd),
-            lint_cmd=shlex.split(args.lint_cmd) if args.lint_cmd else None,
-            timeout_seconds=args.timeout,
-            tasks_dir=args.tasks_dir,
-        )
+        needs_review = assess_suite_readiness(tasks)
+        if needs_review:
+            readiness_msg = format_readiness_warning(needs_review, args.tasks_dir)
+            if args.strict_tasks:
+                print(f"Error: {readiness_msg}", file=sys.stderr)
+                return 2
+            print(f"[Warning] {readiness_msg}", file=sys.stderr)
+        try:
+            orchestrator = BenchmarkOrchestrator(
+                repo_path=args.repo,
+                tasks=tasks,
+                matrix=matrix,
+                output_dir=args.output_dir,
+                test_cmd=test_cmd,
+                lint_cmd=lint_cmd,
+                timeout_seconds=args.timeout,
+                tasks_dir=args.tasks_dir,
+                repeats=args.repeats,
+                concurrency=args.concurrency,
+                pricing_overrides=pricing_overrides,
+                sandbox_isolation=args.sandbox_isolation,
+                strict_tasks=args.strict_tasks,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         records = orchestrator.run_all()
         print(
             f"Completed {len(records)} benchmark runs. Reports generated in {args.output_dir} "
@@ -479,6 +825,33 @@ def main(argv: list[str] | None = None) -> int:
         return _run_monitor(
             brain_dir=args.brain_dir, limit=args.limit, follow=args.follow, full=args.full
         )
+
+    if args.subcommand == "refine-tasks":
+        try:
+            cfg = RefineConfig(
+                tool=args.tool,
+                model=args.model,
+                command_template=args.command_template,
+                argv=tuple(args.argv) if args.argv is not None else None,
+                only_needs_review=args.only_needs_review,
+                task_ids=tuple(args.task_id),
+                timeout_seconds=args.timeout,
+                max_retries=args.max_retries,
+                dry_run=args.dry_run,
+                fail_on_error=args.fail_on_error,
+            )
+            summary = TaskPromptRefiner().refine_tasks(args.tasks_dir, cfg)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(_format_refine_summary(summary, dry_run=args.dry_run))
+        if args.dry_run or summary.attempted_count == 0:
+            return 0
+        if args.fail_on_error and summary.failed_count >= 1:
+            return 1
+        if summary.attempted_count > 0 and summary.refined_count == 0:
+            return 1
+        return 0
 
     return 1
 

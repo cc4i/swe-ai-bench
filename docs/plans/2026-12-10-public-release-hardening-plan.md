@@ -3,7 +3,7 @@ slug: public-release-hardening
 kind: plan
 status: shipped
 shipped: 8ff61c6
-approved_by: @cc4i
+approved_by: "@cc4i"
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-public-release-hardening-design.md
 ---

@@ -3,7 +3,7 @@ slug: quickstart-antigravity-reliability
 kind: plan
 status: shipped
 shipped: 5402334
-approved_by: @cc4i
+approved_by: "@cc4i"
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-quickstart-antigravity-reliability-design.md
 ---
