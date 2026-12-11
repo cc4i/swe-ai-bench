@@ -1,7 +1,8 @@
 ---
 slug: benchmark-matrix-hardening
 kind: plan
-status: in-progress
+status: shipped
+shipped: 23841ec
 approved_by: "@cc4i"
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-benchmark-matrix-hardening-design.md
@@ -186,7 +187,7 @@ Every contract below mirrors the approved spec with zero open implementation dec
 - [x] **Step 9.4 (Live E2E Smoke & Fresh-Context Audit)**: Re-mine target Go repo into gitignored `bench-tasks/` with `--history-mode auto --auto-test-cmd --verify` (verifying merge deduplication and `go test -v`), run a live smoke benchmark on a hooked task into gitignored `bench-results/` confirming zero `hook_denials`, real source edits, granular `go_test` counts, and clean repo hygiene, and complete independent read-only Stage 4 verification of the Amendment A2 diff.
 
 ### Execution Group 7: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 

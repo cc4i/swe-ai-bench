@@ -1,7 +1,8 @@
 ---
 slug: report-progressive-disclosure-and-expanded-metrics
 kind: plan
-status: in-progress
+status: shipped
+shipped: c02f9cc
 approved_by: "@cc4i"
 approved_on: 2026-12-11
 parent: docs/specs/2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md
@@ -129,7 +130,7 @@ Every symbol, signature, formula, section heading, table column, DOM selector, a
 - [x] **Step 4.3**: Regenerate `docs/INDEX.md` via `python3 .sdlc/scripts/generate_docs_index.py` and run full verification: `make verify`, `make eval`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, `python3 .sdlc/scripts/check_agents_md.py`, and `python3 .sdlc/scripts/agent_surfaces.py check` (all must exit 0).
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 

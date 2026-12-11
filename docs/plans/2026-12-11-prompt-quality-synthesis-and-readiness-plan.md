@@ -1,7 +1,8 @@
 ---
 slug: prompt-quality-synthesis-and-readiness
 kind: plan
-status: in-progress
+status: shipped
+shipped: c02f9cc
 approved_by: "@cc4i"
 approved_on: 2026-12-11
 parent: docs/specs/2026-12-11-prompt-quality-synthesis-and-readiness-design.md
@@ -177,7 +178,7 @@ Every helper signature, regex, schema key, isolation invariant, and exit code is
 - [x] **Step 4.3**: Regenerate `docs/INDEX.md` (`python3 .sdlc/scripts/generate_docs_index.py`) and run full verification gates (`make verify`, `make eval`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, `python3 .sdlc/scripts/generate_docs_index.py --check`, `python3 .sdlc/scripts/check_agents_md.py`, `python3 .sdlc/scripts/agent_surfaces.py check`).
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ### Execution Group 6: Amendment A1 (Live Calibration & Default Refiner Model)
 *Pinned contracts (Spec §8):*
