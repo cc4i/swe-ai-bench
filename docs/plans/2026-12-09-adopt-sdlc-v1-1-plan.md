@@ -3,7 +3,7 @@ slug: adopt-sdlc-v1-1
 kind: plan
 status: shipped
 shipped: 8ff61c6
-approved_by: @cc4i
+approved_by: "@cc4i"
 approved_on: 2026-12-09
 parent: none
 ---

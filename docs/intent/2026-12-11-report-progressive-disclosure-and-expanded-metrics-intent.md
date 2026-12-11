@@ -1,7 +1,7 @@
 ---
 slug: report-progressive-disclosure-and-expanded-metrics
 kind: intent
-status: proposed
+status: accepted
 ---
 
 # Intent: Report Progressive Disclosure and Expanded Metrics
@@ -80,5 +80,5 @@ status: proposed
 ---
 
 ## 6. Approval & Handover
-- **Product Owner Review**: [ ] Approved by @cc4i on YYYY-MM-DD
-- **Ready for Stage 2a (Spec)**: `docs/specs/YYYY-MM-DD-report-progressive-disclosure-and-expanded-metrics-design.md` (created after intent acceptance)
+- **Product Owner Review**: [x] Approved by @cc4i on 2026-12-11
+- **Ready for Stage 2a (Spec)**: `docs/specs/2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md`

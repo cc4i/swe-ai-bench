@@ -292,6 +292,10 @@ class TestSandboxAndMiner(unittest.TestCase):
             "commit_sha",
             "verified",
             "warnings",
+            "prompt_quality",
+            "prompt_gaps",
+            "prompt_source",
+            "prompt_synthesizer",
         }
         # Newest commit (TASK-001): >240-char summary truncated to 240 via [:237] + "..."
         m1 = json.loads((tasks_out / mined[0].task_id / "meta.json").read_text(encoding="utf-8"))

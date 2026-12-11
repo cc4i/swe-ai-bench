@@ -688,14 +688,17 @@ class TestRunnerAndReport(unittest.TestCase):
         # Markdown checks
         self.assertEqual(md_text.count("**PASS** (⏱️ TIMEOUT)"), 2)
         self.assertNotIn("**FAIL** (⏱️ TIMEOUT)", md_text)
-        # Appears in both ## 0 Angle 1 Scorecard and ## 1 Executive Leaderboard
-        self.assertEqual(md_text.count("300.1s (1 ⏱️)"), 2)
-        self.assertEqual(md_text.count("300.2s (1 ⏱️)"), 2)
+        # Appears once in Tier 1.1 Executive Leaderboard (P50 / P95 latency)
+        self.assertEqual(md_text.count("300.1s / 300.1s (1 ⏱️)"), 1)
+        self.assertEqual(md_text.count("300.2s / 300.2s (1 ⏱️)"), 1)
         self.assertNotIn("20.0s (0 ⏱️)", md_text)
-        # Non-#1 100%-pass model with 1 regression must NOT say "zero regressions"
-        self.assertIn("1 regression", md_text)
-        self.assertIn("2 regressions (tightest Git diffs)", md_text)
-        self.assertNotIn("100% resolved + zero regressions", md_text)
+        # Dynamic Angle 2 regression reporting in Tier 1 Winner & Tier 2.1 Outcome Pillar
+        tier1_md = md_text.split("## 1. Executive Verdict")[1].split("## 2.")[0]
+        self.assertIn("2 regressions", tier1_md)
+        self.assertNotIn("0 regressions", tier1_md)
+        tier2_md = md_text.split("## 2. Four-Pillar Breakdown")[1].split("## 3.")[0]
+        self.assertIn("100.0% (1/1 · 2 P2P)", tier2_md)
+        self.assertIn("100.0% (1/1 · 1 P2P)", tier2_md)
         # Markdown pipe escaping in ## 2 Task Catalog (title, summary, files, criteria) and ## 5 <abbr title>
         self.assertIn(r"Fix A \| B pricing", md_text)
         self.assertIn(r"Handles X \| Y cases", md_text)

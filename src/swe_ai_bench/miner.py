@@ -36,6 +36,7 @@ REJECTION_REASON_KEYS: tuple[str, ...] = (
     "verify_base_passed",
     "verify_oracle_failed",
     "verify_timeout",
+    "prompt_not_ready",
 )
 
 _SOURCE_EXT_TO_LANG: dict[str, str] = {
@@ -252,20 +253,148 @@ _KW_FEATURE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXPECTED_INTERFACE_CAP = 25
+_DOC_COMMENT_MAX_LEN = 140
+
+_MERGE_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:Merge pull request #\d+ from .*|Merge branch '.*' into .*|See merge request .*)$",
+    re.IGNORECASE,
+)
+
+_DOC_DIRECTIVE_RE = re.compile(
+    r"^(?:go:|nolint\b|eslint-|@ts-|noqa\b|type:\s*ignore\b|pragma:|pyright:|"
+    + r"(?:TO" + r"DO|FIX" + r"ME|XXX|HACK)(?:\b|:))",
+    re.IGNORECASE,
+)
+
+_PY_ALL_CAPS_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
+_PY_ENUM_BASES: frozenset[str] = frozenset({"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "ReprEnum"})
+
+_NON_PY_IGNORED_PARAM_TOKENS: frozenset[str] = frozenset(
+    {
+        "string",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uintptr",
+        "bool",
+        "boolean",
+        "float",
+        "float32",
+        "float64",
+        "byte",
+        "rune",
+        "error",
+        "any",
+        "void",
+        "number",
+        "str",
+        "usize",
+        "isize",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "f32",
+        "f64",
+        "char",
+        "double",
+        "long",
+        "short",
+        "object",
+        "unknown",
+        "never",
+        "null",
+        "nil",
+        "undefined",
+        "true",
+        "false",
+        "context",
+        "Context",
+        "T",
+        "K",
+        "V",
+        "E",
+        "R",
+        "self",
+        "cls",
+        "mut",
+        "this",
+        "readonly",
+        "public",
+        "private",
+        "protected",
+        "in",
+        "out",
+        "ref",
+        "const",
+        "final",
+        "var",
+        "val",
+        "func",
+        "fn",
+        "type",
+        "struct",
+        "interface",
+        "chan",
+        "map",
+    }
+)
+
+_GO_FUNC_PAT = re.compile(r"^func\s+(?:\([^)]+\)\s*)?(?P<name>[A-Z]\w*)")
+_GO_TYPE_CONST_VAR_PAT = re.compile(r"^(?:type|const|var)\s+(?P<name>[A-Z]\w*)\b")
+
 _NON_PY_DECL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|const)\s+(?P<name>[A-Za-z_]\w*)"
+        r"^export\s+(?:default\s+)?(?:async\s+)?(?:const\s+enum|function|class|interface|type|const|enum|let|var)\s+(?P<name>[A-Za-z_]\w*)"
     ),
-    re.compile(r"^func\s+(?:\([^)]+\)\s*)?(?P<name>[A-Z]\w*)"),
-    re.compile(r"^pub(?:\([^)]+\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)\s+(?P<name>[A-Za-z_]\w*)"),
+    _GO_FUNC_PAT,
+    _GO_TYPE_CONST_VAR_PAT,
+    re.compile(
+        r"^pub(?:\([^)]+\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|const|static|type)\s+(?P<name>[A-Za-z_]\w*)"
+    ),
     re.compile(
         r"^public\s+(?:static\s+)?(?:(?:final|abstract|readonly|sealed|synchronized|async)\s+)*"
         r"(?:(?:class|interface|enum|record)\s+(?P<type_name>[A-Za-z_]\w*)|"
         r"[\w<>\[\], ?]+\s+(?P<method_name>[A-Za-z_]\w*)\s*\()"
     ),
+    re.compile(
+        r"^public\s+(?:static\s+(?:final|readonly)|final\s+static|const)\s+"
+        r"[\w<>\[\], ?]+\s+(?P<name>[A-Za-z_]\w*)\b"
+    ),
+    re.compile(r"^(?:public\s+)?const\s+val\s+(?P<name>[A-Za-z_]\w*)\b"),
 )
 
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_HUNK_NEW_START_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+_CLI_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])--[a-z][a-z0-9-]*[a-z0-9](?:=(?:true|false))?(?![A-Za-z0-9_-])"
+)
+_TEST_DIAGNOSTIC_LINE_RE = re.compile(
+    r"\b(?:t\.(?:Fatal|Fatalf|Error|Errorf|Log|Logf)|pytest\.fail|self\.fail|assert\.Fail|fail\s*\()"
+)
+_TEST_DECL_LINE_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def\s+test_|func\s+Test|t\.Run\s*\(|(?:it|test|describe)\s*\(|import\b|from\s+\S+\s+import\b|package\s+\w+)"
+)
+_ASSERTION_CONTEXT_RE = re.compile(
+    r"(?:\bassert\w*|\bEqual\w*|\bContains\b|\bMatch\w*|\bexpect\s*\(|\btoBe\b|\btoEqual\b|\btoContain\b|\.Error\s*\(\)|strings\.Contains|strings\.EqualFold|==|!=|\s+in\s+)"
+)
+_VERSION_LITERAL_RE = re.compile(r"\bv\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?\b")
+_QUOTED_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'')
+_FORMAT_TOKEN_RE = re.compile(r"(?:%[+\-# 0]*[svdqwfxXgGeEbpt%]|\{\d*\})")
+_FILE_PATH_EXT_RE = re.compile(r"/[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}\b")
 
 _TEST_ASSERTION_RE = re.compile(
     r"(?:\bdef\s+test_\w+|\bassert(?:Equal|NotEqual|True|False|Raises|In|NotIn|IsNone|IsNotNone)?\b|"
@@ -305,6 +434,7 @@ class MineConfig:
     verify_timeout: int = 120
     dry_run: bool = False
     overwrite: bool = False
+    require_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -321,6 +451,8 @@ class MinedCandidateSummary:
     verified: bool
     warnings: tuple[str, ...]
     meta: dict[str, Any]
+    prompt_quality: str = "ready"
+    prompt_gaps: tuple[str, ...] = ()
 
 
 @dataclass
@@ -361,6 +493,9 @@ class _CandidateRecord:
     quality_score: int = 0
     verified: bool = False
     test_cmd: list[str] | None = None
+    prompt_quality: str = "ready"
+    prompt_gaps: list[str] = field(default_factory=list)
+    prompt_source: str = "mined"
 
 
 def validate_mine_config(config: MineConfig, repo_path: Path) -> None:
@@ -719,25 +854,537 @@ def _py_signature_fully_mentioned(sig: str, name: str, mentioned_idents: set[str
     return all(p in mentioned_idents for p in params if p not in ("self", "cls"))
 
 
-def _collect_py_public_symbols(source_text: str) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
-    """Return (top_level_sigs, class_method_sigs) for public Python AST definitions."""
+def _derive_tip_ref(rev_range: str | None) -> str:
+    """Return the upper ref from a revision range (or 'HEAD' when unset/open-ended)."""
+    if not rev_range:
+        return "HEAD"
+    trimmed = rev_range.strip()
+    if not trimmed:
+        return "HEAD"
+    if ".." in trimmed:
+        rhs = trimmed.rsplit("..", 1)[1].strip()
+        return rhs if rhs else "HEAD"
+    return trimmed
+
+
+def _normalize_commit_headline(text: str) -> str:
+    """Normalize a commit subject or merge headline for duplicate detection."""
+    collapsed = " ".join(text.split()).strip().lower()
+    no_punct = collapsed.rstrip(".,:;!?").strip()
+    no_pr = re.sub(r"\s*\(#\d+\)\s*$", "", no_punct)
+    return no_pr.rstrip(".,:;!?").strip()
+
+
+def _harvest_enclosing_merge_body(
+    repo_path: Path,
+    commit_sha: str,
+    git_env: dict[str, str],
+    tip_ref: str = "HEAD",
+    commit_subject: str = "",
+) -> str:
+    """Harvest cleaned PR/merge description for the earliest enclosing non-first-parent merge of commit_sha."""
+    try:
+        anc_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "rev-list",
+                "--ancestry-path",
+                "--merges",
+                f"{commit_sha}..{tip_ref}",
+            ],
+            cwd=repo_path,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if anc_proc.returncode != 0:
+            return ""
+
+        fp_proc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "rev-list",
+                "--first-parent",
+                "--merges",
+                f"{commit_sha}..{tip_ref}",
+            ],
+            cwd=repo_path,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if fp_proc.returncode != 0:
+            return ""
+
+        ancestry = [ln.strip() for ln in anc_proc.stdout.splitlines() if ln.strip()]
+        fp_set = {ln.strip() for ln in fp_proc.stdout.splitlines() if ln.strip()}
+        common = [m for m in ancestry if m in fp_set]
+        if not common:
+            return ""
+
+        m_sha = common[-1]
+        is_anc = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "merge-base",
+                "--is-ancestor",
+                commit_sha,
+                f"{m_sha}^1",
+            ],
+            cwd=repo_path,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if is_anc.returncode != 1:
+            return ""
+
+        body_proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "log", "-1", "--format=%b", m_sha],
+            cwd=repo_path,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if body_proc.returncode != 0:
+            return ""
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+    kept_lines = [
+        ln
+        for ln in body_proc.stdout.splitlines()
+        if not _MERGE_BOILERPLATE_LINE_RE.match(ln.strip())
+    ]
+    cleaned = _strip_verification_stat_lines(_strip_git_trailers("\n".join(kept_lines)))
+    if not cleaned:
+        return ""
+    if commit_subject and _normalize_commit_headline(cleaned) == _normalize_commit_headline(commit_subject):
+        return ""
+    return cleaned
+
+
+def _strip_inline_slash_comment(line: str) -> str:
+    """Strip trailing '//' comment outside quoted/backtick string literals."""
+    in_quote: str | None = None
+    escaped = False
+    n = len(line)
+    for i, ch in enumerate(line):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            return line[:i].rstrip()
+    return line
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Scan balanced (...) starting at open_idx, respecting single/double/backtick quotes."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i
+    return None
+
+
+def _strip_nested_parens(text: str) -> str:
+    """Remove nested balanced (...) sub-expressions inside a parameter list."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "(":
+            res = _extract_balanced_parens(text, i)
+            if res is not None:
+                _, close_idx = res
+                out.append(" ")
+                i = close_idx + 1
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _skip_optional_generics(text: str, idx: int) -> int:
+    n = len(text)
+    while idx < n and text[idx].isspace():
+        idx += 1
+    if idx < n and text[idx] in ("<", "["):
+        open_ch = text[idx]
+        close_ch = ">" if open_ch == "<" else "]"
+        depth = 0
+        for i in range(idx, n):
+            if text[i] == open_ch:
+                depth += 1
+            elif text[i] == close_ch:
+                depth -= 1
+                if depth == 0:
+                    idx = i + 1
+                    break
+        while idx < n and text[idx].isspace():
+            idx += 1
+    return idx
+
+
+def _non_py_signature_fully_mentioned(
+    sig: str,
+    name: str,
+    commit_text: str,
+    mentioned_idents: set[str],
+    enclosing_type: str | None = None,
+) -> bool:
+    """True when a non-Python public contract is sufficiently described in commit_text."""
+    if name not in mentioned_idents:
+        return False
+    if enclosing_type is not None:
+        return enclosing_type in mentioned_idents and name in mentioned_idents
+
+    search_start = 0
+    m_go_recv = re.match(r"^func\s+\(", sig)
+    if m_go_recv:
+        recv_res = _extract_balanced_parens(sig, m_go_recv.end() - 1)
+        if recv_res is not None:
+            search_start = recv_res[1] + 1
+
+    m_name = re.search(rf"\b{re.escape(name)}\b", sig[search_start:])
+    if m_name is not None:
+        after_gen = _skip_optional_generics(sig, search_start + m_name.end())
+        if after_gen < len(sig) and sig[after_gen] == "(":
+            paren_res = _extract_balanced_parens(sig, after_gen)
+            if paren_res is None:
+                return False
+            stripped_params = _strip_nested_parens(paren_res[0])
+            param_idents = [
+                tok
+                for tok in _IDENT_RE.findall(stripped_params)
+                if tok not in _NON_PY_IGNORED_PARAM_TOKENS
+            ]
+            if param_idents:
+                return all(p in mentioned_idents for p in param_idents)
+            return f"{name}(" in commit_text
+
+    return True
+
+
+def _format_concise_doc(raw_comment: str) -> str:
+    """Extract a concise single-sentence doc-comment (<= 140 chars), stripping prefixes and directives."""
+    if not raw_comment:
+        return ""
+    kept: list[str] = []
+    for raw_line in raw_comment.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if kept:
+                break
+            continue
+        if line.startswith("///"):
+            line = line[3:]
+        elif line.startswith("//!"):
+            line = line[3:]
+        elif line.startswith("//"):
+            line = line[2:]
+        elif line.startswith("/**"):
+            line = line[3:]
+        elif line.startswith("/*"):
+            line = line[2:]
+        elif line.startswith("#"):
+            line = line[1:]
+        elif line.startswith("*/"):
+            line = line[2:]
+        elif line.startswith("*"):
+            line = line[1:]
+        if line.endswith("*/"):
+            line = line[:-2]
+        line = line.strip()
+        if not line:
+            if kept:
+                break
+            continue
+        if _DOC_DIRECTIVE_RE.match(line):
+            continue
+        kept.append(line)
+
+    text = " ".join(" ".join(kept).split())
+    if not text:
+        return ""
+    dot_idx = text.find(". ")
+    if dot_idx != -1:
+        text = text[: dot_idx + 1]
+    if len(text) > _DOC_COMMENT_MAX_LEN:
+        text = text[: _DOC_COMMENT_MAX_LEN - 3] + "..."
+    return text
+
+
+def _extract_leading_doc_comment(file_lines: list[str], line_idx: int, lang: str) -> str:
+    """Collect immediately preceding contiguous comment lines (zero blank lines) and format concisely."""
+    if line_idx <= 0 or line_idx >= len(file_lines):
+        return ""
+    collected: list[str] = []
+    in_block_comment = False
+    j = line_idx - 1
+    while j >= 0:
+        stripped = file_lines[j].strip()
+        if not stripped:
+            break
+        if in_block_comment:
+            collected.append(stripped)
+            if "/*" in stripped:
+                in_block_comment = False
+            j -= 1
+            continue
+        if stripped.startswith(("//", "///")):
+            collected.append(stripped)
+            j -= 1
+            continue
+        if stripped.endswith("*/"):
+            collected.append(stripped)
+            if "/*" not in stripped:
+                in_block_comment = True
+            j -= 1
+            continue
+        if not collected and lang == "rust" and stripped.startswith("#["):
+            j -= 1
+            continue
+        if not collected and lang in ("java", "kotlin", "csharp") and stripped.startswith("@"):
+            j -= 1
+            continue
+        break
+    if not collected:
+        return ""
+    collected.reverse()
+    return _format_concise_doc("\n".join(collected))
+
+
+def _update_block_depths(
+    line: str,
+    brace_depth: int,
+    paren_depth: int,
+    in_block_comment: bool,
+) -> tuple[int, int, bool]:
+    """Update brace/paren depth and block-comment state across a non-Python source line."""
+    in_quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            if line[i + 1] == "/":
+                break
+            if line[i + 1] == "*":
+                in_block_comment = True
+                i += 2
+                continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        i += 1
+    return brace_depth, paren_depth, in_block_comment
+
+
+_GO_GROUP_BLOCK_RE = re.compile(r"^(const|var)\s*\(")
+_GO_STRUCT_BLOCK_RE = re.compile(r"^type\s+([A-Z]\w*)(?:\[[^\]]*\])?\s+struct\s*\{")
+_TS_OBJ_BLOCK_RE = re.compile(
+    r"^export\s+(?:default\s+)?(?:interface|type)\s+([A-Za-z_]\w*)(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?\s*(?:=\s*)?\{"
+)
+_RUST_STRUCT_BLOCK_RE = re.compile(
+    r"^pub(?:\([^)]+\))?\s+struct\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*(?:where\s+[^{]+)?\{"
+)
+
+
+def _index_non_py_enclosing_blocks(
+    file_lines: list[str],
+    lang: str,
+) -> dict[int, tuple[str, str]]:
+    """Map 0-based line indices to top-level enclosing block (kind, block_name) for Go/TS/JS/Rust."""
+    if lang not in ("go", "typescript", "javascript", "rust"):
+        return {}
+    enclosing: dict[int, tuple[str, str]] = {}
+    brace_depth = 0
+    paren_depth = 0
+    in_block_comment = False
+    active_kind: str | None = None
+    active_name = ""
+    active_open_depth = 0
+
+    for idx, raw_line in enumerate(file_lines):
+        code = _strip_inline_slash_comment(raw_line).strip() if not in_block_comment else ""
+        if active_kind is not None:
+            if active_kind in ("const", "var") and paren_depth == active_open_depth and brace_depth == 0:
+                if not code.startswith(")"):
+                    enclosing[idx] = (active_kind, "")
+            elif active_kind in ("struct", "interface", "rust_struct") and brace_depth == active_open_depth:
+                if not code.startswith("}"):
+                    enclosing[idx] = (active_kind, active_name)
+
+        pending: tuple[str, str] | None = None
+        if not in_block_comment and brace_depth == 0 and paren_depth == 0 and code:
+            if lang == "go":
+                m_grp = _GO_GROUP_BLOCK_RE.match(code)
+                if m_grp:
+                    pending = (m_grp.group(1), "")
+                else:
+                    m_st = _GO_STRUCT_BLOCK_RE.match(code)
+                    if m_st:
+                        pending = ("struct", m_st.group(1))
+            elif lang in ("typescript", "javascript"):
+                m_ts = _TS_OBJ_BLOCK_RE.match(code)
+                if m_ts:
+                    pending = ("interface", m_ts.group(1))
+            elif lang == "rust":
+                m_rs = _RUST_STRUCT_BLOCK_RE.match(code)
+                if m_rs:
+                    pending = ("rust_struct", m_rs.group(1))
+
+        brace_depth, paren_depth, in_block_comment = _update_block_depths(
+            raw_line, brace_depth, paren_depth, in_block_comment
+        )
+
+        if pending is not None:
+            p_kind, p_name = pending
+            if p_kind in ("const", "var") and paren_depth > 0:
+                active_kind, active_name, active_open_depth = p_kind, p_name, paren_depth
+            elif p_kind in ("struct", "interface", "rust_struct") and brace_depth > 0:
+                active_kind, active_name, active_open_depth = p_kind, p_name, brace_depth
+
+        if active_kind in ("const", "var") and paren_depth < active_open_depth:
+            active_kind = None
+            active_name = ""
+        elif active_kind in ("struct", "interface", "rust_struct") and brace_depth < active_open_depth:
+            active_kind = None
+            active_name = ""
+
+    return enclosing
+
+
+def _collect_py_public_symbols(
+    source_text: str,
+) -> tuple[dict[str, tuple[str, str]], dict[tuple[str, str], tuple[str, str]]]:
+    """Return (top_level, class_members) mapping Python public symbols to (signature, concise_doc)."""
     tree = ast.parse(source_text)
-    top_level: dict[str, str] = {}
-    class_methods: dict[tuple[str, str], str] = {}
+    top_level: dict[str, tuple[str, str]] = {}
+    class_members: dict[tuple[str, str], tuple[str, str]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not node.name.startswith("_"):
-                top_level[node.name] = _format_py_func_sig(node)
+                doc = _format_concise_doc(ast.get_docstring(node) or "")
+                top_level[node.name] = (_format_py_func_sig(node), doc)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and _PY_ALL_CAPS_RE.match(node.target.id):
+                top_level[node.target.id] = (
+                    f"{node.target.id}: {ast.unparse(node.annotation)}",
+                    "",
+                )
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and _PY_ALL_CAPS_RE.match(target.id):
+                    top_level[target.id] = (target.id, "")
         elif isinstance(node, ast.ClassDef):
             if not node.name.startswith("_"):
                 bases = ", ".join(ast.unparse(b) for b in node.bases)
-                top_level[node.name] = f"class {node.name}({bases})" if bases else f"class {node.name}"
+                cls_sig = f"class {node.name}({bases})" if bases else f"class {node.name}"
+                cls_doc = _format_concise_doc(ast.get_docstring(node) or "")
+                top_level[node.name] = (cls_sig, cls_doc)
+                base_names: set[str] = set()
+                for b in node.bases:
+                    if isinstance(b, ast.Name):
+                        base_names.add(b.id)
+                    elif isinstance(b, ast.Attribute):
+                        base_names.add(b.attr)
+                is_enum = bool(base_names & _PY_ENUM_BASES)
                 for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
-                        class_methods[(node.name, item.name)] = (
-                            f"class {node.name}: {_format_py_func_sig(item)}"
-                        )
-    return top_level, class_methods
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if not item.name.startswith("_"):
+                            m_doc = _format_concise_doc(ast.get_docstring(item) or "")
+                            class_members[(node.name, item.name)] = (
+                                f"class {node.name}: {_format_py_func_sig(item)}",
+                                m_doc,
+                            )
+                    elif isinstance(item, ast.AnnAssign):
+                        if isinstance(item.target, ast.Name) and not item.target.id.startswith("_"):
+                            class_members[(node.name, item.target.id)] = (
+                                f"class {node.name}: {item.target.id}: {ast.unparse(item.annotation)}",
+                                "",
+                            )
+                    elif is_enum and isinstance(item, ast.Assign):
+                        for target in item.targets:
+                            if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                                class_members[(node.name, target.id)] = (
+                                    f"class {node.name}: {target.id}",
+                                    "",
+                                )
+    return top_level, class_members
 
 
 def _has_binary_or_missing_hunks(diff_text: str) -> bool:
@@ -751,6 +1398,219 @@ def _has_binary_or_missing_hunks(diff_text: str) -> bool:
     return not has_hunk
 
 
+_GO_BLOCK_CONST_RE = re.compile(r"^(?P<name>[A-Z]\w*)(?:\s+.+)?$")
+_GO_STRUCT_FIELD_RE = re.compile(r"^(?P<name>[A-Z]\w*)\s+(?P<rest>.+)$")
+_TS_PROP_RE = re.compile(r"^(?:readonly\s+)?(?P<name>[A-Za-z_]\w*)\??\s*:\s*(?P<type>.+)$")
+_RUST_FIELD_RE = re.compile(r"^pub(?:\([^)]+\))?\s+(?P<name>[A-Za-z_]\w*)\s*:\s*(?P<type>.+)$")
+
+
+def _extract_expected_interfaces_with_docs(
+    repo_path: Path,
+    parent_sha: str,
+    commit_sha: str,
+    src_files: list[str],
+    src_diff: str,
+    test_code_diff: str,
+    commit_text: str,
+    git_env: dict[str, str],
+) -> list[tuple[str, str]]:
+    """Extract newly added public contracts (sig, concise_doc) referenced in tests and omitted from commit_text."""
+    test_added_lines = [
+        ln[1:] for ln in test_code_diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    test_idents = set(_IDENT_RE.findall("\n".join(test_added_lines)))
+    if not test_idents:
+        return []
+    mentioned_idents = set(_IDENT_RE.findall(commit_text))
+
+    entries: list[tuple[str, str]] = []
+    seen_sigs: set[str] = set()
+
+    def _add(sig: str, doc: str = "") -> None:
+        if sig and sig not in seen_sigs and len(entries) < _EXPECTED_INTERFACE_CAP:
+            seen_sigs.add(sig)
+            entries.append((sig, doc))
+
+    # 1. Python files via AST comparison
+    for path in src_files:
+        if _language_for_path(path) != "python":
+            continue
+        try:
+            new_src = _git_show_file(repo_path, commit_sha, path, git_env)
+            if new_src is None:
+                continue
+            old_src = _git_show_file(repo_path, parent_sha, path, git_env) or ""
+            new_top, new_members = _collect_py_public_symbols(new_src)
+            old_top, old_members = _collect_py_public_symbols(old_src) if old_src else ({}, {})
+        except (subprocess.SubprocessError, OSError, SyntaxError, ValueError):
+            continue
+        for name, (sig, doc) in new_top.items():
+            if (
+                name not in old_top
+                and name in test_idents
+                and not _py_signature_fully_mentioned(sig, name, mentioned_idents)
+            ):
+                _add(sig, doc)
+        for (cls_name, member_name), (sig, doc) in new_members.items():
+            if (cls_name, member_name) in old_members or member_name not in test_idents:
+                continue
+            if _PY_SIG_ARGS_RE.search(sig):
+                if cls_name in old_top and not _py_signature_fully_mentioned(sig, member_name, mentioned_idents):
+                    _add(sig, doc)
+            else:
+                if not (cls_name in mentioned_idents and member_name in mentioned_idents):
+                    _add(sig, doc)
+
+    # 2. Non-Python files via diff scan enriched with git-show enclosing block context & doc-comments
+    has_non_py = any(_language_for_path(p) not in (None, "python") for p in src_files)
+    if has_non_py and len(entries) < _EXPECTED_INTERFACE_CAP:
+        file_lines_cache: dict[str, list[str] | None] = {}
+        enclosing_cache: dict[str, dict[int, tuple[str, str]]] = {}
+
+        def _get_file_ctx(rel_path: str, lang: str) -> tuple[list[str] | None, dict[int, tuple[str, str]]]:
+            if rel_path not in file_lines_cache:
+                try:
+                    raw_text = _git_show_file(repo_path, commit_sha, rel_path, git_env)
+                except (subprocess.SubprocessError, OSError):
+                    raw_text = None
+                if raw_text is None:
+                    file_lines_cache[rel_path] = None
+                    enclosing_cache[rel_path] = {}
+                else:
+                    lines_list = raw_text.splitlines()
+                    file_lines_cache[rel_path] = lines_list
+                    enclosing_cache[rel_path] = _index_non_py_enclosing_blocks(lines_list, lang)
+            return file_lines_cache[rel_path], enclosing_cache[rel_path]
+
+        cur_file: str | None = None
+        cur_lang: str | None = None
+        in_header = False
+        new_line_no = 0
+        for line in src_diff.splitlines():
+            if line.startswith("diff --git "):
+                in_header = True
+                cur_file = None
+                cur_lang = None
+                new_line_no = 0
+                continue
+            if line.startswith("@@ "):
+                in_header = False
+                m_hunk = _HUNK_NEW_START_RE.match(line)
+                new_line_no = int(m_hunk.group(1)) if m_hunk else 0
+                continue
+            if in_header and line.startswith("+++ "):
+                raw = _unquote_git_path(line[4:])
+                if raw != "/dev/null":
+                    cur_file = raw[2:] if raw.startswith("b/") else raw
+                    cur_lang = _language_for_path(cur_file)
+                continue
+            if in_header:
+                continue
+
+            if line.startswith(" "):
+                if new_line_no > 0:
+                    new_line_no += 1
+                continue
+            if not (line.startswith("+") and not line.startswith("+++")):
+                continue
+
+            line_idx = new_line_no - 1 if new_line_no > 0 else -1
+            if new_line_no > 0:
+                new_line_no += 1
+
+            if not cur_file or cur_lang in (None, "python"):
+                continue
+
+            raw_added = line[1:]
+            is_unindented = raw_added == raw_added.lstrip(" \t")
+            added = raw_added.strip()
+            if not added or added.startswith(("//", "/*", "*", "*/")):
+                continue
+
+            file_lines, enclosing_map = _get_file_ctx(cur_file, cur_lang)
+            cleaned_code = _strip_inline_slash_comment(added).strip()
+
+            matched_top = False
+            for pat in _NON_PY_DECL_PATTERNS:
+                if pat is _GO_TYPE_CONST_VAR_PAT and cur_lang != "go":
+                    continue
+                if cur_lang == "go" and pat in (_GO_FUNC_PAT, _GO_TYPE_CONST_VAR_PAT) and not is_unindented:
+                    continue
+                m = pat.match(cleaned_code)
+                if not m:
+                    continue
+                matched_top = True
+                groups = m.groupdict()
+                sym = groups.get("name") or groups.get("type_name") or groups.get("method_name")
+                sig = _truncate_signature_header(cleaned_code)
+                if (
+                    sym
+                    and sym in test_idents
+                    and not _non_py_signature_fully_mentioned(sig, sym, commit_text, mentioned_idents)
+                ):
+                    doc = (
+                        _extract_leading_doc_comment(file_lines, line_idx, cur_lang)
+                        if file_lines is not None and line_idx >= 0
+                        else ""
+                    )
+                    _add(sig, doc)
+                break
+
+            if matched_top or file_lines is None or line_idx < 0:
+                continue
+
+            block = enclosing_map.get(line_idx)
+            if block is None:
+                continue
+            block_kind, block_name = block
+            if block_kind in ("const", "var") and cur_lang == "go":
+                header = _truncate_signature_header(cleaned_code)
+                m_const = _GO_BLOCK_CONST_RE.match(header)
+                if m_const:
+                    sym = m_const.group("name")
+                    sig = f"{block_kind} {header}"
+                    if sym in test_idents and not _non_py_signature_fully_mentioned(
+                        sig, sym, commit_text, mentioned_idents
+                    ):
+                        doc = _extract_leading_doc_comment(file_lines, line_idx, cur_lang)
+                        _add(sig, doc)
+            elif block_kind == "struct" and cur_lang == "go":
+                header = _truncate_signature_header(cleaned_code)
+                m_fld = _GO_STRUCT_FIELD_RE.match(header)
+                if m_fld:
+                    sym = m_fld.group("name")
+                    sig = f"type {block_name} struct: {sym} {m_fld.group('rest').strip()}"
+                    if sym in test_idents and not _non_py_signature_fully_mentioned(
+                        sig, sym, commit_text, mentioned_idents, enclosing_type=block_name
+                    ):
+                        doc = _extract_leading_doc_comment(file_lines, line_idx, cur_lang)
+                        _add(sig, doc)
+            elif block_kind == "interface" and cur_lang in ("typescript", "javascript"):
+                prop_clean = cleaned_code.rstrip(";,").strip()
+                m_prop = _TS_PROP_RE.match(prop_clean)
+                if m_prop and not m_prop.group("name").startswith("_"):
+                    sym = m_prop.group("name")
+                    sig = f"interface {block_name}: {prop_clean}"
+                    if sym in test_idents and not _non_py_signature_fully_mentioned(
+                        sig, sym, commit_text, mentioned_idents, enclosing_type=block_name
+                    ):
+                        doc = _extract_leading_doc_comment(file_lines, line_idx, cur_lang)
+                        _add(sig, doc)
+            elif block_kind == "rust_struct" and cur_lang == "rust":
+                fld_clean = cleaned_code.rstrip(",").strip()
+                m_rfld = _RUST_FIELD_RE.match(fld_clean)
+                if m_rfld and not m_rfld.group("name").startswith("_"):
+                    sym = m_rfld.group("name")
+                    sig = f"pub struct {block_name}: {fld_clean}"
+                    if sym in test_idents and not _non_py_signature_fully_mentioned(
+                        sig, sym, commit_text, mentioned_idents, enclosing_type=block_name
+                    ):
+                        doc = _extract_leading_doc_comment(file_lines, line_idx, cur_lang)
+                        _add(sig, doc)
+
+    return entries
+
+
 def _extract_expected_interfaces(
     repo_path: Path,
     parent_sha: str,
@@ -762,85 +1622,170 @@ def _extract_expected_interfaces(
     git_env: dict[str, str],
 ) -> list[str]:
     """Extract newly added public signatures referenced in test_code_diff and absent from commit_text."""
-    test_added_lines = [
-        ln[1:] for ln in test_code_diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+    return [
+        sig
+        for sig, _doc in _extract_expected_interfaces_with_docs(
+            repo_path=repo_path,
+            parent_sha=parent_sha,
+            commit_sha=commit_sha,
+            src_files=src_files,
+            src_diff=src_diff,
+            test_code_diff=test_code_diff,
+            commit_text=commit_text,
+            git_env=git_env,
+        )
     ]
-    test_idents = set(_IDENT_RE.findall("\n".join(test_added_lines)))
-    if not test_idents:
-        return []
-    mentioned_idents = set(_IDENT_RE.findall(commit_text))
 
-    sigs: list[str] = []
-    seen_sigs: set[str] = set()
 
-    def _add(sig: str) -> None:
-        if sig and sig not in seen_sigs and len(sigs) < 15:
-            seen_sigs.add(sig)
-            sigs.append(sig)
+def _cli_flag_mentioned(flag: str, text: str) -> bool:
+    """Return True when exact CLI flag token appears in text with non-flag boundaries."""
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])", text) is not None
 
-    # 1. Python files via AST comparison
-    for path in src_files:
-        if _language_for_path(path) != "python":
+
+def _extract_test_cli_flags(test_code_diff: str) -> list[str]:
+    """Extract deduplicated long CLI flags referenced in added non-comment, non-diagnostic test lines."""
+    flags: list[str] = []
+    seen: set[str] = set()
+    for line in test_code_diff.splitlines():
+        if not (line.startswith("+") and not line.startswith("+++")):
             continue
-        try:
-            new_src = _git_show_file(repo_path, commit_sha, path, git_env)
-            if new_src is None:
-                continue
-            old_src = _git_show_file(repo_path, parent_sha, path, git_env) or ""
-            new_top, new_methods = _collect_py_public_symbols(new_src)
-            old_top, old_methods = _collect_py_public_symbols(old_src) if old_src else ({}, {})
-        except (subprocess.SubprocessError, SyntaxError, ValueError):
+        raw = line[1:]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", "//", "/*", "*", "*/")):
             continue
-        for name, sig in new_top.items():
-            if (
-                name not in old_top
-                and name in test_idents
-                and not _py_signature_fully_mentioned(sig, name, mentioned_idents)
-            ):
-                _add(sig)
-        for (cls_name, method_name), sig in new_methods.items():
-            if (
-                cls_name in old_top
-                and (cls_name, method_name) not in old_methods
-                and method_name in test_idents
-                and not _py_signature_fully_mentioned(sig, method_name, mentioned_idents)
-            ):
-                _add(sig)
+        if _TEST_DIAGNOSTIC_LINE_RE.search(raw):
+            continue
+        for match in _CLI_FLAG_RE.findall(raw):
+            if match not in seen:
+                seen.add(match)
+                flags.append(match)
+                if len(flags) >= 10:
+                    return flags
+    return flags
 
-    # 2. Non-Python files via top-level declaration regex on added diff lines
-    has_non_py = any(_language_for_path(p) not in (None, "python") for p in src_files)
-    if has_non_py and len(sigs) < 15:
-        cur_file: str | None = None
-        in_header = False
-        for line in src_diff.splitlines():
-            if line.startswith("diff --git "):
-                in_header = True
-                cur_file = None
-                continue
-            if line.startswith("@@ "):
-                in_header = False
-                continue
-            if in_header and line.startswith("+++ "):
-                raw = _unquote_git_path(line[4:])
-                if raw != "/dev/null":
-                    cur_file = raw[2:] if raw.startswith("b/") else raw
-                continue
-            if in_header or not cur_file or _language_for_path(cur_file) in (None, "python"):
-                continue
-            if not (line.startswith("+") and not line.startswith("+++")):
-                continue
-            added = line[1:].strip()
-            for pat in _NON_PY_DECL_PATTERNS:
-                m = pat.match(added)
-                if not m:
-                    continue
-                groups = m.groupdict()
-                sym = groups.get("name") or groups.get("type_name") or groups.get("method_name")
-                if sym and sym in test_idents and sym not in mentioned_idents:
-                    _add(_truncate_signature_header(added))
-                break
 
-    return sigs
+def _extract_test_contract_literals(
+    test_code_diff: str,
+    src_diff: str | None = None,
+) -> list[str]:
+    """Extract deduplicated version literals and multi-word behavioral phrases from test assertion lines."""
+    src_body: str | None = None
+    src_body_lower: str | None = None
+    if src_diff:
+        src_body = "\n".join(
+            ln[1:]
+            for ln in src_diff.splitlines()
+            if (ln.startswith("+") and not ln.startswith("+++")) or ln.startswith(" ")
+        )
+        src_body_lower = src_body.lower()
+
+    literals: list[str] = []
+    seen: set[str] = set()
+    for line in test_code_diff.splitlines():
+        if not (line.startswith("+") and not line.startswith("+++")):
+            continue
+        raw = line[1:]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", "//", "/*", "*", "*/")):
+            continue
+        if _TEST_DECL_LINE_RE.search(raw) or _TEST_DIAGNOSTIC_LINE_RE.search(raw):
+            continue
+        if not _ASSERTION_CONTEXT_RE.search(raw):
+            continue
+        for m in _QUOTED_STRING_RE.finditer(raw):
+            val = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+            if not val or val in seen:
+                continue
+            low = val.lower()
+            if (
+                "http://" in low
+                or "https://" in low
+                or "./" in val
+                or _FORMAT_TOKEN_RE.search(val)
+                or _FILE_PATH_EXT_RE.search(val)
+            ):
+                continue
+
+            is_version = bool(len(val) <= 80 and _VERSION_LITERAL_RE.fullmatch(val))
+            is_phrase = False
+            if not is_version and 6 <= len(val) <= 80:
+                words = [
+                    tok.strip("()[]{}.,;:!?\"'-")
+                    for tok in val.split()
+                ]
+                alpha_words = [w for w in words if w.isalpha()]
+                if len(alpha_words) >= 2 and any(len(w) >= 3 for w in alpha_words):
+                    is_phrase = True
+
+            if is_version or is_phrase:
+                if src_body is not None:
+                    if is_version:
+                        if val not in src_body:
+                            continue
+                    else:
+                        assert src_body_lower is not None
+                        if low not in src_body_lower:
+                            continue
+                seen.add(val)
+                literals.append(val)
+                if len(literals) >= 15:
+                    return literals
+    return literals
+
+
+def _assess_prompt_readiness(
+    prompt_text: str,
+    warnings: list[str],
+    test_cli_flags: list[str],
+    test_contract_literals: list[str],
+) -> tuple[str, list[str]]:
+    """Classify mined prompt readiness as 'ready' or 'needs_review' with up to 10 deterministic gaps."""
+    gaps: list[str] = []
+    if "sparse_commit_message" in warnings:
+        gaps.append("sparse_commit_message: commit and enclosing merge have no descriptive body")
+    for flag in test_cli_flags:
+        if not _cli_flag_mentioned(flag, prompt_text):
+            gaps.append(f"missing_cli_flag: {flag}")
+    prompt_lower = prompt_text.lower()
+    for lit in test_contract_literals:
+        if _VERSION_LITERAL_RE.fullmatch(lit):
+            missing = lit not in prompt_text
+        else:
+            missing = lit.lower() not in prompt_lower
+        if missing:
+            gaps.append(f"missing_test_literal: {lit}")
+    capped = gaps[:10]
+    if not capped:
+        return "ready", []
+    return "needs_review", capped
+
+
+def assess_suite_readiness(tasks: list[TaskSpec]) -> list[tuple[str, list[str]]]:
+    """Return (task_id, prompt_gaps) entries for every task marked prompt_quality == 'needs_review'."""
+    return [
+        (task.task_id, list(task.prompt_gaps))
+        for task in tasks
+        if task.prompt_quality == "needs_review"
+    ]
+
+
+def format_readiness_warning(
+    needs_review: list[tuple[str, list[str]]],
+    tasks_dir: Path | None = None,
+) -> str:
+    """Format an actionable readiness summary naming unready tasks, gaps, and refine-tasks command."""
+    tasks_arg = str(tasks_dir) if tasks_dir is not None else ".evals/tasks"
+    lines = [
+        f"{len(needs_review)} task(s) have prompt_quality='needs_review' and may be underspecified:"
+    ]
+    for task_id, gaps in needs_review:
+        gap_str = "; ".join(gaps) if gaps else "prompt_quality marked needs_review"
+        lines.append(f"  - {task_id}: {gap_str}")
+    lines.append(
+        f"Run `swe-ai-bench refine-tasks --tasks-dir {tasks_arg} --only-needs-review` "
+        "to synthesize clearer prompts before benchmarking."
+    )
+    return "\n".join(lines)
 
 
 def _classify_category(
@@ -1146,7 +2091,8 @@ def _build_prompt_text(
     stripped_body: str,
     src_files: list[str],
     prompt_hints: str,
-    expected_interfaces: list[str],
+    expected_interfaces: list[str] | list[tuple[str, str]],
+    expected_cli_flags: list[str] | None = None,
 ) -> str:
     sections: list[str] = [f"# Task: {subject}"]
     if stripped_body:
@@ -1164,11 +2110,29 @@ def _build_prompt_text(
         sections.append("## Affected Modules\n" + "\n".join(f"- `{p}`" for p in sorted(src_files)))
 
     if expected_interfaces:
-        iface_lines = "\n".join(f"- `{sig}`" for sig in expected_interfaces)
+        rendered_ifaces: list[str] = []
+        for entry in expected_interfaces:
+            if isinstance(entry, tuple):
+                sig, doc = entry
+            else:
+                sig, doc = entry, ""
+            if doc:
+                rendered_ifaces.append(f"- `{sig}`: {doc}")
+            else:
+                rendered_ifaces.append(f"- `{sig}`")
+        iface_lines = "\n".join(rendered_ifaces)
         sections.append(
             "## Expected Interface\n"
             "Ensure compatibility with the following newly introduced public signatures:\n"
             f"{iface_lines}"
+        )
+
+    if expected_cli_flags:
+        flag_lines = "\n".join(f"- `{flag}`" for flag in expected_cli_flags)
+        sections.append(
+            "## Expected CLI Flags\n"
+            "Ensure compatibility with the following CLI flags referenced by tests:\n"
+            f"{flag_lines}"
         )
 
     sections.append(
@@ -1234,6 +2198,22 @@ class TaskLoader:
                 if raw_cmd:
                     per_task_cmd = shlex.split(raw_cmd)
 
+            prompt_quality = "unknown"
+            prompt_gaps: list[str] = []
+            meta_file = entry / "meta.json"
+            if meta_file.is_file():
+                try:
+                    meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    meta_obj = None
+                if isinstance(meta_obj, dict):
+                    raw_quality = meta_obj.get("prompt_quality")
+                    if raw_quality in ("ready", "needs_review"):
+                        prompt_quality = str(raw_quality)
+                    raw_gaps = meta_obj.get("prompt_gaps")
+                    if isinstance(raw_gaps, list):
+                        prompt_gaps = [str(item) for item in raw_gaps]
+
             tasks.append(
                 TaskSpec(
                     task_id=entry.name,
@@ -1244,6 +2224,8 @@ class TaskLoader:
                     relevant_files=relevant_files,
                     ground_truth_lines_changed=gt_lines,
                     test_cmd=per_task_cmd,
+                    prompt_quality=prompt_quality,
+                    prompt_gaps=prompt_gaps,
                 )
             )
         return tasks
@@ -1262,6 +2244,10 @@ def _build_mined_meta(
     commit_sha: str = "",
     verified: bool = False,
     warnings: list[str] | None = None,
+    prompt_quality: str = "ready",
+    prompt_gaps: list[str] | None = None,
+    prompt_source: str = "mined",
+    prompt_synthesizer: str | None = None,
 ) -> dict[str, Any]:
     title = " ".join(subject.split()) or task_id
     if len(title) > 120:
@@ -1307,6 +2293,10 @@ def _build_mined_meta(
         "commit_sha": commit_sha,
         "verified": bool(verified),
         "warnings": list(warnings or []),
+        "prompt_quality": prompt_quality,
+        "prompt_gaps": list(prompt_gaps or []),
+        "prompt_source": prompt_source,
+        "prompt_synthesizer": prompt_synthesizer,
     }
 
 
@@ -1540,24 +2530,41 @@ class GitTaskMiner:
             ["log", "-1", "--format=%b", commit_sha], git_env, check=False
         ).stdout
         stripped_body = _strip_verification_stat_lines(_strip_git_trailers(raw_body))
+        prompt_source = "mined"
+        if not stripped_body and len(parents_str.split()) == 1:
+            harvested = _harvest_enclosing_merge_body(
+                repo_path=self.repo_path,
+                commit_sha=commit_sha,
+                git_env=git_env,
+                tip_ref=_derive_tip_ref(config.rev_range),
+                commit_subject=subject,
+            )
+            if harvested:
+                stripped_body = harvested
+                prompt_source = "mined_with_merge_pr"
         warnings: list[str] = []
         if manifest_files:
             warnings.append("manifest_modified")
         if not stripped_body:
             warnings.append("sparse_commit_message")
 
-        expected_interfaces = _extract_expected_interfaces(
+        commit_text = f"{subject}\n{stripped_body}"
+        expected_interfaces = _extract_expected_interfaces_with_docs(
             repo_path=self.repo_path,
             parent_sha=parent_sha,
             commit_sha=commit_sha,
             src_files=src_files,
             src_diff=src_diff,
             test_code_diff=test_code_diff,
-            commit_text=f"{subject}\n{stripped_body}",
+            commit_text=commit_text,
             git_env=git_env,
         )
         if expected_interfaces:
             warnings.append("interface_inferred_from_diff")
+
+        test_cli_flags = _extract_test_cli_flags(test_code_diff)
+        missing_cli_flags = [f for f in test_cli_flags if not _cli_flag_mentioned(f, commit_text)]
+        test_contract_literals = _extract_test_contract_literals(test_code_diff, src_diff)
 
         prompt_text = _build_prompt_text(
             subject=subject,
@@ -1565,7 +2572,18 @@ class GitTaskMiner:
             src_files=src_files,
             prompt_hints=config.prompt_hints,
             expected_interfaces=expected_interfaces,
+            expected_cli_flags=missing_cli_flags,
         )
+        prompt_quality, prompt_gaps = _assess_prompt_readiness(
+            prompt_text=prompt_text,
+            warnings=warnings,
+            test_cli_flags=test_cli_flags,
+            test_contract_literals=test_contract_literals,
+        )
+        if config.require_ready and prompt_quality != "ready":
+            rejection_counts["prompt_not_ready"] += 1
+            return None
+
         category = _classify_category(subject, stripped_body, src_files, file_statuses)
         difficulty = _grade_difficulty(src_lines, src_files, src_diff)
 
@@ -1590,6 +2608,9 @@ class GitTaskMiner:
             difficulty=difficulty,
             prompt_text=prompt_text,
             warnings=warnings,
+            prompt_quality=prompt_quality,
+            prompt_gaps=prompt_gaps,
+            prompt_source=prompt_source,
         )
         rec.quality_score = _score_candidate(rec)
         return rec
@@ -1766,6 +2787,10 @@ class GitTaskMiner:
                 commit_sha=rec.commit_sha,
                 verified=rec.verified,
                 warnings=rec.warnings,
+                prompt_quality=rec.prompt_quality,
+                prompt_gaps=rec.prompt_gaps,
+                prompt_source=rec.prompt_source,
+                prompt_synthesizer=None,
             )
 
             test_patch_path: Path | None = None
@@ -1797,6 +2822,8 @@ class GitTaskMiner:
                     relevant_files=list(rec.src_files),
                     ground_truth_lines_changed=rec.src_lines,
                     test_cmd=list(rec.test_cmd) if rec.test_cmd is not None else None,
+                    prompt_quality=rec.prompt_quality,
+                    prompt_gaps=list(rec.prompt_gaps),
                 )
             )
             selected_summaries.append(
@@ -1811,6 +2838,8 @@ class GitTaskMiner:
                     verified=rec.verified,
                     warnings=tuple(rec.warnings),
                     meta=meta_payload,
+                    prompt_quality=rec.prompt_quality,
+                    prompt_gaps=tuple(rec.prompt_gaps),
                 )
             )
 

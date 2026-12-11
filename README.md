@@ -52,13 +52,18 @@ PYTHONPATH=src python3 -m swe_ai_bench --help
 # 1. Verify harness integrity and unit/integration tests
 make verify
 
-# 2. Mine reproducible tasks (including meta.json) from an existing Git repo with commit history
+# 2. Mine reproducible tasks (including v1.5.0 readiness metadata in meta.json)
 swe-ai-bench mine-tasks \
   --repo /path/to/existing-repo \
   --output bench-tasks \
   --max-tasks 10
 
-# 3. Run the benchmark matrix (parallel execution, multi-trial repeats, custom pricing optional)
+# 2b. (Optional) Refine needs_review prompts into leak-free 6-section issue specs (defaults: --tool antigravity --model gemini-4-neon-high; preserves prompt.raw.md)
+swe-ai-bench refine-tasks \
+  --tasks-dir bench-tasks \
+  --only-needs-review
+
+# 3. Run the benchmark matrix (add --strict-tasks to fail fast on needs_review prompts)
 swe-ai-bench run \
   --repo /path/to/existing-repo \
   --tasks-dir bench-tasks \
@@ -78,7 +83,7 @@ swe-ai-bench report \
 
 > **Quickstart tips**:
 > - **Check installed CLI harnesses**: Every tool in `--matrix` must be installed and authenticated on `PATH` (verify with `which agy claude codex`); missing binaries exit with code `127`. Start with `examples/matrix.antigravity.example.json` (`agy` only: `opus-5.5-high` vs. `gemini-4-neon-high`) if `claude` or `codex` is not installed on your machine, and switch to `examples/matrix.example.json` once all three CLIs are available.
-> - **Target an existing repo with commit history**: `mine-tasks` scans up to 500 commits (`--max-commits`) with balanced stratified diversity (`--strategy balanced`), automatic PR merge fallback (`--history-mode auto`), 3-way code/test/noise separation, subsystem-level prompt hints (`--prompt-hints dir`), and optional worktree oracle validation (`--verify` / `--verify-cmd`). Point `--repo` at an existing active repository (rather than a fresh 1–2 commit starter repo) and use `--dry-run` to preview candidates before writing task folders.
+> - **Target an existing repo with commit history**: `mine-tasks` scans up to 500 commits (`--max-commits`) with balanced stratified diversity (`--strategy balanced`), automatic PR merge fallback (`--history-mode auto`), enclosing merge/PR body harvest for empty-body branch commits, 3-way code/test/noise separation, subsystem-level prompt hints (`--prompt-hints dir`), expanded public interface/CLI-flag extraction, optional worktree oracle validation (`--verify` / `--verify-cmd`), and optional readiness filtering (`--require-ready`). Point `--repo` at an existing active repository (rather than a fresh 1–2 commit starter repo), use `--dry-run` to preview candidates, and optionally run `refine-tasks --only-needs-review` before `run --strict-tasks`.
 > - **CLI invocation & monorepo scoping**: If `swe-ai-bench` is not on your `PATH`, substitute `PYTHONPATH=src python3 -m swe_ai_bench`. Run `agy models` to inspect valid `antigravity` (`agy`) slugs and effort tiers. On polyglot monorepos, pass `--include-path <PREFIX/**>`, `--lang <LANG>`, and `--auto-test-cmd` (or `--verify-cmd`) to generate scoped `test_cmd.txt` overrides automatically.
 
 ---
@@ -143,10 +148,14 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`), persists
 | **Zero-Regression & Lint Hygiene** | `0%` | `10%` | `max(0, 100 - 15 * (regressions / repeats) - 10 * (lint_warnings / repeats))` |
 
 - **Resolved-Only Fair Cohort Bounds**: Configurations with `0` resolved tasks receive `0.0` scores (`N/A` sub-scores, `Contender` badge) and never distort cohort minimums for passing configurations. Speed, Precision, Token Efficiency, and Churn are averaged strictly over resolved runs.
-- **Measured-Telemetry Eligibility Split**: Configurations with `"estimated"` or `"missing"` telemetry on resolved runs render `N/A (est.)` for Token Efficiency and cannot anchor `min_tok`; configurations with any estimated/missing run cannot win `Lowest CPRT` or enter the Accuracy-vs-CPRT Pareto frontier.
-- **Stratified & Pareto Reports**: `report.md` and `report.html` include per-Category, per-Difficulty, and per-Language pass-rate tables (inferring language from `meta.json` `files` when omitted), `Cache Hit %`, `Failure Reason`, multi-trial Per-Task summaries, and an offline inline SVG Accuracy-vs-CPRT Pareto chart (`compute_pareto_frontier()`).
+- **Measured-Telemetry Eligibility Split**: Configurations with `"estimated"` or `"missing"` telemetry on resolved runs render `N/A (est.)` for Token Efficiency and cannot anchor `min_tok`; configurations with any estimated/missing run append `(est.)` to `CPRT` and all-attempt `Effective Tokens / Pass` and cannot win `Lowest CPRT` or enter the Accuracy-vs-CPRT Pareto frontier.
+- **4-Tier Progressive Disclosure Reports (Zero Schema Changes)**: Both `report.md` and self-contained offline `report.html` regenerate directly from any existing or legacy `results.jsonl` without re-running benchmarks, organized into four progressive tiers:
+  1. **Tier 1 — Executive Verdict**: Run scope metadata strip, Dual-Angle Winner summary, compact 8-column Executive Leaderboard (sortable by Angle 1 / Angle 2 in HTML; adds a 9th `pass@k / pass^k` column in Markdown on multi-trial runs), sticky section jump navigation in HTML, inline SVG Accuracy-vs-CPRT Pareto chart (`compute_pareto_frontier()`), and 6-dimension normalized sub-score breakdown.
+  2. **Tier 2 — Four-Pillar Breakdown**: Computed strictly from existing `BenchmarkRunRecord` fields across **2.1 Outcome & Code Quality** (`Pass@1`, aggregate `F2P Pass Rate %`, `Patch Regression Rate %` with broken `P2P` count, source `Diff Churn` + avg `+added / -deleted`, `Lint Clean Rate %` — noting `new_linter_warnings` defaults to `0` when `--lint-cmd` is omitted — and `dependency_hallucination_count`), **2.2 Cost & Token Efficiency** (`CPRT`, avg cost/run, all-attempt `Effective Tokens / Pass`, avg input/output tokens, `token_in_out_ratio`, `Cache Hit %`, avg `uncached_input_tokens`, and `telemetry_source`/`cost_source` provenance), **2.3 Agentic Trajectory & Navigation** (`total_turns`, `files_inspected`/`files_edited`, `file_relevance_precision`, `patch_application_failures`, `error_self_correction_ratio`, aggregated `hook_denials`, and 9-state Failure Mode Breakdown with stacked proportional bars in HTML), and **2.4 Latency & Wall-Clock Speed** (R-7 linear-interpolation `P50` / `P95` wall-clock latency, resolved mean vs. all-runs mean, timeout count & rate %, plus a `P50`/Mean/`P95` spread strip in HTML).
+  3. **Tier 3 — Cross-Axis & Stratified Slices**: Axis 1 (`Model-vs-Model (Same Tool)`), Axis 2 (`Cross-Tool (Same Model)` grouped by `canonical_model`), and Stratified `Pass@1` tables (`By Difficulty`, `By Category`, `By Language`, inferring language from `meta.json` `files` when omitted).
+  4. **Tier 4 — Granular Details & Collapsible Appendices**: Full Per-Task Run Matrix (with client-side Configuration and Outcome filters in HTML), followed by collapsible `<details>` appendices in HTML (and bottom Markdown tables) for the Per-Task Latency & Token Footprint chart (HTML), Benchmark Task Catalog, and Metric Formulas & Field Mapping.
 - **Content-Hashed Resume Cache**: Re-running `swe-ai-bench run` against an existing `--output-dir` skips completed `(task_id, config_id, trial_index)` slots whose 16-char `content_hash` (covering the harness schema version, `sandbox_isolation`, the effective agent prompt, `test_patch.diff`, `test_cmd`, `lint_cmd`, `effective_timeout`, pricing rates, and hashed `env`) still matches, while automatically retrying `cli_missing` and `verification_error` entries and superseding invalidated slots without duplicates.
-- **Environment-Failure Exclusion**: Runs classified `verification_error` stay in the Per-Task matrix but are excluded from scorecards, leaderboards, stratified tables, and the Pareto chart; both reports print `Excluded from scoring: N run(s) with verification_error`.
+- **Environment-Failure Exclusion**: Runs classified `verification_error` stay in Tier 4.1 Per-Task Run Matrix but are excluded from Tiers 1–3 scorecards, leaderboards, Four-Pillar metrics, stratified tables, and the Pareto chart; both reports print `Excluded from scoring: N run(s) with verification_error`.
 - **Diagnostic Visibility**: The Per-Task matrix shows `timeout (tests pass)` when a timed-out run's post-kill verification passes, `timeout (N hook denials)` / `hook_blocked (N denials)` when pre-tool hooks denied edits, plus an `F2P` column (`fail_to_pass_passed/fail_to_pass_total`), so strict timeout failures or hook denials are immediately visible alongside `EfficiencyMetrics.hook_denials`.
 
 ---
@@ -213,14 +222,22 @@ Each task is a subdirectory under `--tasks-dir` (see the synthetic 6-file exampl
 | `test_patch.diff` (or `eval_patch.diff`) | Recommended | [test_patch.diff](examples/tasks/TASK-001-fix-discount-rounding/test_patch.diff) | Hidden verification test patch applied **after** agent exit and diff capture |
 | `ground_truth.diff` | Optional | [ground_truth.diff](examples/tasks/TASK-001-fix-discount-rounding/ground_truth.diff) | Reference patch used for `ground_truth_lines_changed`, `diff_churn_score`, and `relevant_files` |
 | `test_cmd.txt` | Optional | [test_cmd.txt](examples/tasks/TASK-001-fix-discount-rounding/test_cmd.txt) | Per-task verification command overriding `--test-cmd` |
-| `meta.json` | Optional | [meta.json](examples/tasks/TASK-001-fix-discount-rounding/meta.json) | Display and provenance metadata (`short_id`, `title`, `difficulty`, `summary`, `criteria`, `files`, plus mined `category`, `commit_sha`, `verified`, `warnings`) |
+| `meta.json` | Optional | [meta.json](examples/tasks/TASK-001-fix-discount-rounding/meta.json) | Display, taxonomy, and readiness metadata (`short_id`, `title`, `difficulty`, `summary`, `criteria`, `files`, `category`, `commit_sha`, `verified`, `warnings`, plus v1.5.0 `prompt_quality`, `prompt_gaps`, `prompt_source`, `prompt_synthesizer`) |
+| `prompt.raw.md` | Auto-backup | Generated by `refine-tasks` | Original deterministically mined `prompt.md` preserved atomically on first refinement (never overwritten on re-refinement) for human diff review |
+| `prompt.rejected.md` | Diagnostic | Generated on failed `refine-tasks` | Rejected draft and structured anti-leakage/structure/coverage violation reasons when all bounded synthesis attempts fail (leaving `prompt.md` untouched) |
 
-### Creating Tasks: `mine-tasks` vs. `init-task`
+### Creating & Refining Tasks: `mine-tasks`, `refine-tasks`, and `init-task`
 
 | Method | Best For | What It Creates |
 | :--- | :--- | :--- |
-| `swe-ai-bench mine-tasks` | Bootstrapping balanced, reproducible tasks from Git history | Scans up to 500 commits (`commits` + PR `merges` fallback), filters non-code noise/size/mixed-stack commits, grades `category` and `Easy`/`Medium`/`Hard` difficulty, extracts anti-leakage prompts + public interface hints, and writes `base_commit.txt`, `prompt.md`, `test_patch.diff`, `ground_truth.diff`, `meta.json`, and optional `test_cmd.txt` (`--auto-test-cmd` / `--verify`) |
+| `swe-ai-bench mine-tasks` | Bootstrapping balanced, reproducible tasks offline from Git history | Scans up to 500 commits (`commits` + PR `merges` fallback), harvests enclosing PR merge bodies for empty-body branch commits, filters noise/size/mixed-stack commits, extracts expanded public contracts (functions, classes, constants, enums, struct/interface fields, single-sentence doc-comments, and test-referenced CLI flags), grades readiness (`prompt_quality`, `prompt_gaps`, optional `--require-ready`), and writes `base_commit.txt`, `prompt.md`, `test_patch.diff`, `ground_truth.diff`, 14-key `meta.json`, and optional `test_cmd.txt` |
+| `swe-ai-bench refine-tasks` | Opt-in upgrading of `needs_review` prompts into clear 6-section GitHub-issue specs | Reuses existing configured CLI adapters (`antigravity`, `claude-code`, `codex`, or custom `--command-template`/`--argv`) inside an isolated empty `TemporaryDirectory` (zero `.git`, zero repo files, zero ground-truth function bodies in input), enforces an automated Anti-Leakage + 6-Section Structure + Contract Coverage gate with bounded retries (`--max-retries` `0..3`), preserves `prompt.raw.md`, stamps `meta.json` (`ready` / `synthesized`), and writes `prompt.rejected.md` on failure without mutating `prompt.md` or downgrading already-`ready` tasks |
 | `swe-ai-bench init-task` | Authoring curated or synthetic tasks by hand | Scaffolds `base_commit.txt`, `prompt.md`, empty `test_patch.diff`, and empty `ground_truth.diff` |
+
+> **3-Layer Prompt Quality Pipeline**:
+> 1. **Layer 1 (Offline Deterministic Extraction)**: `mine-tasks` remains 100% offline with zero hidden LLM calls, surfacing enclosing PR descriptions (excluding direct-to-main commits), parameter-checked polyglot public contracts, leading single-sentence doc-comments, and `## Expected CLI Flags` with zero function bodies.
+> 2. **Layer 2 (Opt-In Isolated Refinement)**: `refine-tasks` runs strictly on demand inside a fresh empty temporary directory (`stream_progress=False, concurrent_mode=False`), fails closed on timeouts or non-zero exits, blocks test filenames/functions, private helpers, `>= 6`-token implementation-body shingles, and workstation/git paths before writing `prompt.md`, and returns deterministic exit codes (`0` success/dry-run, `1` failure, `2` config error).
+> 3. **Layer 3 (Readiness Tiering & Pre-Run Guard)**: `swe-ai-bench run` emits a single `[Warning]` on `stderr` when any task is marked `needs_review` (and proceeds for backward compatibility), while `--strict-tasks` fails fast with exit code `2` before creating any sandbox or spending API tokens. Legacy task suites lacking `prompt_quality` default to `unknown` and run cleanly under both modes.
 
 ---
 
@@ -286,10 +303,11 @@ Example `examples/matrix.example.json`:
 
 | Subcommand | Key Flags & Defaults | Purpose |
 | :--- | :--- | :--- |
-| `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`), `--max-commits <N>` (`500`), `--history-mode auto\|commits\|merges`, `--strategy balanced\|recent`, `--prompt-hints dir\|none\|files`, `--include-path`/`--exclude-path`, `--lang`, `--auto-test-cmd`, `--verify`/`--verify-cmd`, `--dry-run`, `--overwrite` | Mine representative, deduplicated, noise-filtered tasks (`base_commit.txt`, `prompt.md`, diffs, v1.2 `meta.json`, optional `test_cmd.txt` including `go test -v` for Go) with optional `FAIL_TO_PASS` + oracle worktree validation and idempotent re-mining |
+| `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`), `--max-commits <N>` (`500`), `--history-mode auto\|commits\|merges`, `--strategy balanced\|recent`, `--prompt-hints dir\|none\|files`, `--include-path`/`--exclude-path`, `--lang`, `--auto-test-cmd`, `--verify`/`--verify-cmd`, `--require-ready`, `--dry-run`, `--overwrite` | Mine representative, deduplicated, noise-filtered tasks offline (`base_commit.txt`, `prompt.md` with merge/PR harvest, expanded polyglot contracts/doc-comments, and `## Expected CLI Flags`, diffs, 14-key `meta.json` with `prompt_quality`/`prompt_gaps`, optional `test_cmd.txt`) with optional `FAIL_TO_PASS` + oracle worktree validation, readiness filtering, and idempotent re-mining |
+| `refine-tasks` | `--tasks-dir <DIR>` (`.evals/tasks`), `--tool <TOOL>` (`antigravity`), `--model <MODEL>` (`gemini-4-neon-high`), `--command-template`/`--argv`, `--only-needs-review`, `--task-id <ID>` (rep), `--timeout <SEC>` (`180`), `--max-retries <N>` (`1`, `0..3`), `--dry-run`, `--fail-on-error` | Opt-in refinement of task prompts into 6-section GitHub-issue specs using existing CLI adapters inside an empty `TemporaryDirectory` with automated Anti-Leakage + Structure + Contract Coverage verification, `prompt.raw.md` preservation, `prompt.rejected.md` diagnostics, and deterministic exit codes (`0`/`1`/`2`) |
 | `init-task` | `--tasks-dir <DIR>`, `--id <TASK_ID>` (req), `--base-commit <SHA>` (`HEAD`) | Scaffold an empty 4-file task directory for manual authoring |
-| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--pricing <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`600`), `--repeats <K>` (`1`), `--concurrency <N>` (`1`), `--sandbox-isolation hooks\|full\|none` (`hooks`) | Validate inputs fail-fast, execute `(Tool x Model x Task x Trial)` matrix in contamination-free `base_commit` sandboxes with repo hook isolation (restored before verify), PGID timeout cleanup, cached baselines, forensic artifacts, content-hashed resume, and fair Pareto reports |
-| `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt) | Regenerate `report.md` and `report.html` (Wilson 95% CI, `pass@k`/`pass^k`, `Cache Hit %`, `Failure Reason`, stratified breakdowns, SVG Pareto chart) |
+| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--pricing <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`600`), `--repeats <K>` (`1`), `--concurrency <N>` (`1`), `--sandbox-isolation hooks\|full\|none` (`hooks`), `--strict-tasks` | Validate inputs fail-fast (emitting pre-run `[Warning]` on `needs_review` tasks or exiting `2` under `--strict-tasks`), execute `(Tool x Model x Task x Trial)` matrix in contamination-free `base_commit` sandboxes with repo hook isolation (restored before verify), PGID timeout cleanup, cached baselines, forensic artifacts, content-hashed resume, and fair Pareto reports |
+| `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt) | Regenerate 4-Tier Progressive Disclosure `report.md` and self-contained offline `report.html` from any existing `results.jsonl` (sortable Executive Leaderboard, Four-Pillar metrics with F2P/Patch Regression/Lint Clean rates, all-attempt Effective Tokens/Pass, R-7 `P50`/`P95` latency & spread strips, 9-state failure bars, Wilson 95% CI, `pass@k`/`pass^k`, SVG Pareto chart, cross-axis/stratified slices, filterable Per-Task matrix, and collapsible appendices) |
 | `monitor` | `--brain-dir <DIR>` (defaults to `$ANTIGRAVITY_BRAIN_DIR`, or auto-scans Antigravity CLI and IDE brain dirs), `--limit <N>` (`5`), `--follow` / `--no-follow`, `--full` | Inspect or live-stream active conversation transcripts (`BENCHMARK_FULL_TRANSCRIPT=1` for full steps) |
 
 ---
@@ -298,7 +316,7 @@ Example `examples/matrix.example.json`:
 
 | Path | Contents |
 | :--- | :--- |
-| `src/swe_ai_bench/` | Core package (`cli.py`, `runner.py`, `sandbox.py`, `adapters.py`, `miner.py`, `telemetry.py`, `report.py`, `models.py`) |
+| `src/swe_ai_bench/` | Core package (`cli.py`, `runner.py`, `sandbox.py`, `adapters.py`, `miner.py`, `refiner.py`, `telemetry.py`, `report.py`, `models.py`) |
 | `tests/` | Unit and isolated-sandbox integration tests |
 | `examples/matrix.antigravity.example.json` | Fast 2-entry `antigravity`-only (`agy`) model comparison matrix (`opus-5.5-high` vs. `gemini-4-neon-high`) |
 | `examples/matrix.example.json` | Sample 4-entry cross-tool and cross-model benchmark matrix (`agy`, `claude`, `codex`) |
@@ -306,3 +324,5 @@ Example `examples/matrix.example.json`:
 | `docs/specs/001-initial-mvp.md` | Initial MVP specification ([roadmap](docs/plans/00-ROADMAP.md)) |
 | `docs/specs/2026-12-10-public-release-hardening-design.md` | Public release hardening specification |
 | `docs/specs/2026-12-10-benchmark-matrix-hardening-design.md` | Benchmark matrix hardening specification |
+| `docs/specs/2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md` | 4-Tier progressive disclosure report & expanded metrics specification |
+| `docs/specs/2026-12-11-prompt-quality-synthesis-and-readiness-design.md` | Hybrid 3-layer prompt quality synthesis & readiness specification |

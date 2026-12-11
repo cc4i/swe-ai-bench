@@ -1106,7 +1106,8 @@ class TestGroup3FairScoringAndParetoReports(unittest.TestCase):
         out_tricky = self.tmp_dir / "rep_tricky"
         t_paths = generate_reports([tricky_rec], out_tricky, task_catalog=tricky_cat)
         t_md = t_paths["markdown"].read_text(encoding="utf-8")
-        sec6_lines = [ln for ln in t_md.split("## 6. Per-Task Run Matrix")[1].splitlines() if ln.startswith("| `")]
+        sec41 = t_md.split("### 4.1 Per-Task Run Matrix")[1].split("### 4.2")[0]
+        sec6_lines = [ln for ln in sec41.splitlines() if ln.startswith("| `")]
         self.assertEqual(len(sec6_lines), 1)
         self.assertIn("T&#124;PIPE NL", sec6_lines[0])
 
@@ -2014,10 +2015,12 @@ class TestAmendmentA1ValidityFixes(unittest.TestCase):
         html_text = paths["html"].read_text(encoding="utf-8")
         self.assertIn("Excluded from scoring: 1 run(s) with verification_error (environment failure, re-run to retry).", md)
         self.assertIn("Excluded from scoring: 1 run(s) with verification_error", html_text)
-        section1 = md.split("## 1. Executive Leaderboard")[1].split("## 2.")[0]
-        section5 = md.split("## 5. Stratified Breakdown")[1].split("## 6.")[0]
-        section6 = md.split("## 6. Per-Task Run Matrix")[1]
+        section1 = md.split("## 1. Executive Verdict")[1].split("## 2.")[0]
+        section2 = md.split("## 2. Four-Pillar Breakdown")[1].split("## 3.")[0]
+        section5 = md.split("### 3.3 Stratified Breakdown")[1].split("## 4.")[0]
+        section6 = md.split("### 4.1 Per-Task Run Matrix")[1].split("### 4.2")[0]
         self.assertNotIn("Label envfail", section1)
+        self.assertNotIn("Label envfail", section2)
         self.assertNotIn("Label envfail", section5)
         self.assertIn("Label good", section5)
         self.assertIn("Label good", section1)
@@ -2105,7 +2108,7 @@ class TestAmendmentA1ValidityFixes(unittest.TestCase):
         paths = generate_reports(recs, self.tmp_dir / "rep_diag")
         md = paths["markdown"].read_text(encoding="utf-8")
         html_text = paths["html"].read_text(encoding="utf-8")
-        section6 = md.split("## 6. Per-Task Run Matrix")[1]
+        section6 = md.split("### 4.1 Per-Task Run Matrix")[1].split("### 4.2")[0]
         header = [ln for ln in section6.splitlines() if ln.startswith("| Run ID")][0]
         self.assertIn("| F2P |", header)
         rows = {ln.split("|")[1].strip(): ln for ln in section6.splitlines() if ln.startswith("| `")}

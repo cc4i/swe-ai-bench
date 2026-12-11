@@ -2,7 +2,7 @@
 slug: benchmark-matrix-hardening
 kind: plan
 status: in-progress
-approved_by: @cc4i
+approved_by: "@cc4i"
 approved_on: 2026-12-10
 parent: docs/specs/2026-12-10-benchmark-matrix-hardening-design.md
 ---

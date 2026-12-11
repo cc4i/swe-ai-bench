@@ -25,6 +25,14 @@ No design spec (`parent: none`).
 | [2026-12-10-benchmark-matrix-hardening-design.md](specs/2026-12-10-benchmark-matrix-hardening-design.md) | spec | approved | - |
 | [2026-12-10-benchmark-matrix-hardening-plan.md](plans/2026-12-10-benchmark-matrix-hardening-plan.md) | plan | in-progress | - |
 
+## prompt-quality-synthesis-and-readiness
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-11-prompt-quality-synthesis-and-readiness-intent.md](intent/2026-12-11-prompt-quality-synthesis-and-readiness-intent.md) | intent | accepted | - |
+| [2026-12-11-prompt-quality-synthesis-and-readiness-design.md](specs/2026-12-11-prompt-quality-synthesis-and-readiness-design.md) | spec | approved | - |
+| [2026-12-11-prompt-quality-synthesis-and-readiness-plan.md](plans/2026-12-11-prompt-quality-synthesis-and-readiness-plan.md) | plan | in-progress | - |
+
 ## public-release-hardening
 
 | Artifact | Kind | Status | Shipped |
@@ -45,7 +53,9 @@ No design spec (`parent: none`).
 
 | Artifact | Kind | Status | Shipped |
 |---|---|---|---|
-| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-intent.md](intent/2026-12-11-report-progressive-disclosure-and-expanded-metrics-intent.md) | intent | proposed | - |
+| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-intent.md](intent/2026-12-11-report-progressive-disclosure-and-expanded-metrics-intent.md) | intent | accepted | - |
+| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md](specs/2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md) | spec | approved | - |
+| [2026-12-11-report-progressive-disclosure-and-expanded-metrics-plan.md](plans/2026-12-11-report-progressive-disclosure-and-expanded-metrics-plan.md) | plan | in-progress | - |
 
 ## representative-task-mining
 

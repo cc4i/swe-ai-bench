@@ -72,6 +72,8 @@ class TaskSpec:
     relevant_files: list[str] = field(default_factory=list)
     ground_truth_lines_changed: int = 0
     test_cmd: list[str] | None = None
+    prompt_quality: str = "unknown"
+    prompt_gaps: list[str] = field(default_factory=list)
 
 
 @dataclass

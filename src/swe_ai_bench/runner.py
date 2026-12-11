@@ -12,7 +12,12 @@ import threading
 from typing import Any
 
 from swe_ai_bench.adapters import create_adapter
-from swe_ai_bench.miner import _is_test_path, classify_changed_path
+from swe_ai_bench.miner import (
+    _is_test_path,
+    assess_suite_readiness,
+    classify_changed_path,
+    format_readiness_warning,
+)
 from swe_ai_bench.models import (
     BenchmarkRunRecord,
     CorrectnessMetrics,
@@ -145,6 +150,7 @@ class BenchmarkOrchestrator:
         pricing_overrides: dict[str, dict[str, float]] | None = None,
         run_baseline: bool = True,
         sandbox_isolation: str = "hooks",
+        strict_tasks: bool = False,
     ) -> None:
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= 86400):
             raise ValueError("timeout_seconds must be an integer between 1 and 86400.")
@@ -166,6 +172,11 @@ class BenchmarkOrchestrator:
                 )
             seen_cids.add(cid)
 
+        if strict_tasks:
+            needs_review = assess_suite_readiness(tasks)
+            if needs_review:
+                raise ValueError(format_readiness_warning(needs_review, tasks_dir))
+
         self.repo_path = repo_path.resolve()
         self.tasks = tasks
         self.matrix = matrix
@@ -179,6 +190,7 @@ class BenchmarkOrchestrator:
         self.pricing_overrides = pricing_overrides
         self.run_baseline = run_baseline
         self.sandbox_isolation = sandbox_isolation
+        self.strict_tasks = strict_tasks
 
         self._baseline_cache: dict[str, dict[str, Any] | None] = {}
         self._baseline_locks: dict[str, threading.Lock] = {}

@@ -769,7 +769,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         self.assertEqual((by_sha[med_sha].category, by_sha[med_sha].difficulty), ("feature", "Medium"))
         self.assertEqual((by_sha[hard_sha].category, by_sha[hard_sha].difficulty), ("refactor", "Hard"))
 
-        # Check meta.json exact 10-key schema on disk
+        # Check meta.json exact 14-key v1.5.0 schema on disk
         for m in summary.selected_summaries:
             raw = json.loads((out_dir / m.task_id / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(
@@ -785,6 +785,10 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
                     "commit_sha",
                     "verified",
                     "warnings",
+                    "prompt_quality",
+                    "prompt_gaps",
+                    "prompt_source",
+                    "prompt_synthesizer",
                 },
             )
             self.assertEqual(raw["commit_sha"], m.commit_sha)

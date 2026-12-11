@@ -2,7 +2,7 @@
 slug: representative-task-mining
 kind: spec
 status: approved
-approved_by: @cc4i
+approved_by: "@cc4i"
 approved_on: 2026-12-10
 ---
 
