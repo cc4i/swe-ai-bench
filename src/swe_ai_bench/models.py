@@ -89,6 +89,7 @@ class RunMeta:
     trial_index: int = 1
     content_hash: str = ""
     artifact_dir: str = ""
+    isolate_global_config: bool = False
 
     def __post_init__(self) -> None:
         if not self.config_id:
@@ -123,6 +124,10 @@ class EfficiencyMetrics:
     file_relevance_precision: float
     error_self_correction_ratio: float
     hook_denials: int = 0
+    tool_calls_read: int = 0
+    tool_calls_edit: int = 0
+    tool_calls_bash: int = 0
+    tool_calls_other: int = 0
 
 
 @dataclass
@@ -139,6 +144,12 @@ class EconomicsMetrics:
     cache_hit_rate: float = 0.0
     telemetry_source: str = "unknown"
     cost_source: str = "estimated"
+    thinking_tokens: int = 0
+    cache_creation_1h_tokens: int = 0
+    turn1_prompt_tokens: int = 0
+    peak_prompt_tokens: int = 0
+    cache_write_unmeasured: bool = False
+    estimated_cache_write_tokens: int = 0
 
 
 @dataclass
