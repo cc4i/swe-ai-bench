@@ -102,9 +102,13 @@ class TestRunnerAndReport(unittest.TestCase):
         self.assertEqual(t_env["BENCHMARK_PROMPT"], "Fix bug")
 
     def test_end_to_end_matrix_benchmark_and_reports(self):
+        from swe_ai_bench.miner import MineConfig
+
         tasks_dir = self.tmp_dir / "tasks"
         output_dir = self.tmp_dir / "results"
-        tasks = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_dir, max_tasks=1)
+        tasks = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_dir, config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         self.assertEqual(len(tasks), 1)
         (tasks_dir / tasks[0].task_id / "meta.json").write_text(
             json.dumps({"title": "E2E Discount Rounding Fix", "difficulty": "Easy"}),
@@ -262,8 +266,19 @@ class TestRunnerAndReport(unittest.TestCase):
             [
                 ("antigravity", "opus-5.5-high"),
                 ("antigravity", "gemini-4-neon-high"),
+                ("antigravity", "gemini-4-neon-medium"),
             ],
         )
+        for entry in agy_only_matrix:
+            self.assertIsNotNone(entry.argv)
+            assert entry.argv is not None
+            self.assertEqual(entry.argv[0], "agy")
+            self.assertIn("## Tool & Turn Efficiency", entry.argv[2])
+            self.assertTrue(create_adapter(entry).uses_antigravity_brain)
+        python_template_adapter = create_adapter(
+            MatrixEntry(tool="antigravity", model="opus-5.5-high", command_template='python3 -c "print(1)"')
+        )
+        self.assertFalse(python_template_adapter.uses_antigravity_brain)
         parser = build_parser()
         help_text = parser.format_help()
         self.assertIn("swe-ai-bench", help_text)
@@ -603,7 +618,11 @@ class TestRunnerAndReport(unittest.TestCase):
         self.assertEqual(novenv_lines[1], "/existing/venv")
 
         # Verify evaluate_single_run forwards transcript_path and worktree_path to parse_agent_telemetry
-        tasks = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=self.tmp_dir / "fwd_tasks", max_tasks=1)
+        from swe_ai_bench.miner import MineConfig
+
+        tasks = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=self.tmp_dir / "fwd_tasks", config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         captured_kwargs: dict[str, object] = {}
 
         def _spy_parse(*args, **kwargs):
@@ -781,10 +800,14 @@ class TestRunnerAndReport(unittest.TestCase):
         self.assertIsNone(ns_def.until)
         self.assertEqual(ns_def.history_mode, "auto")
         self.assertEqual(ns_def.strategy, "balanced")
-        self.assertEqual(ns_def.min_lines, 1)
-        self.assertEqual(ns_def.max_lines, 400)
-        self.assertEqual(ns_def.max_files, 10)
+        self.assertEqual(ns_def.min_lines, 5)
+        self.assertEqual(ns_def.max_lines, 250)
+        self.assertEqual(ns_def.max_files, 6)
+        self.assertEqual(ns_def.max_hunks, 24)
         self.assertEqual(ns_def.min_test_lines, 1)
+        self.assertEqual(ns_def.max_test_lines, 1000)
+        self.assertEqual(ns_def.difficulty_mix, "30,50,20")
+        self.assertTrue(ns_def.slice_on_shortfall)
         self.assertEqual(ns_def.prompt_hints, "dir")
         self.assertEqual(ns_def.include_path, [])
         self.assertEqual(ns_def.exclude_path, [])
@@ -873,7 +896,9 @@ class TestRunnerAndReport(unittest.TestCase):
         dry_out = self.tmp_dir / "cli_dry_out"
         buf_out = io.StringIO()
         with patch("sys.stdout", buf_out):
-            rc_dry = cli_main(["mine-tasks", "--repo", str(self.repo_dir), "--output", str(dry_out), "--dry-run"])
+            rc_dry = cli_main(
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(dry_out), "--min-lines", "1", "--dry-run"]
+            )
         self.assertEqual(rc_dry, 0)
         self.assertFalse(dry_out.exists())
         dry_txt = buf_out.getvalue()
@@ -886,7 +911,9 @@ class TestRunnerAndReport(unittest.TestCase):
         real_out = self.tmp_dir / "cli_real_out"
         buf_real = io.StringIO()
         with patch("sys.stdout", buf_real):
-            rc_real = cli_main(["mine-tasks", "--repo", str(self.repo_dir), "--output", str(real_out)])
+            rc_real = cli_main(
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(real_out), "--min-lines", "1"]
+            )
         self.assertEqual(rc_real, 0)
         self.assertTrue(real_out.is_dir())
         real_txt = buf_real.getvalue()
@@ -918,6 +945,34 @@ class TestRunnerAndReport(unittest.TestCase):
             self.assertFalse(fail_out.exists())
 
         # run auto-mining fallback when --tasks-dir is empty invokes GitTaskMiner cleanly
+        auto_repo = self.tmp_dir / "auto_run_repo"
+        auto_repo.mkdir(parents=True, exist_ok=True)
+        _init_demo_git_repo(auto_repo)
+        import subprocess
+        from swe_ai_bench.sandbox import _clean_git_env
+
+        git_env_auto = _clean_git_env()
+        (auto_repo / "src" / "extra_auto.py").write_text(
+            "\n".join(f"AUTO_VAL_{i} = {i}" for i in range(6)) + "\n",
+            encoding="utf-8",
+        )
+        (auto_repo / "tests" / "test_extra_auto.py").write_text(
+            "def test_extra_auto():\n    assert True\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=auto_repo, env=git_env_auto, check=True)
+        subprocess.run(
+            [
+                "git",
+                "commit",
+                "-m",
+                "feat: add scoped auto helper module\n\nAdds six constants for auto-mining test coverage.",
+            ],
+            cwd=auto_repo,
+            env=git_env_auto,
+            check=True,
+            capture_output=True,
+        )
         auto_tasks = self.tmp_dir / "auto_run_tasks"
         auto_out = self.tmp_dir / "auto_run_out"
         matrix_file = self.tmp_dir / "auto_matrix.json"
@@ -939,7 +994,7 @@ class TestRunnerAndReport(unittest.TestCase):
                 [
                     "run",
                     "--repo",
-                    str(self.repo_dir),
+                    str(auto_repo),
                     "--tasks-dir",
                     str(auto_tasks),
                     "--output-dir",

@@ -211,7 +211,7 @@ class TestLayer1DeterministicContractExtraction(unittest.TestCase):
         out_dir = self.tmp_dir / "mined_merge"
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_dir,
-            config=MineConfig(max_tasks=10, strategy="recent"),
+            config=MineConfig(max_tasks=10, min_src_lines=1, strategy="recent"),
         )
         by_sha = {m.commit_sha: (t, m) for t, m in zip(summary.selected_tasks, summary.selected_summaries)}
         pr_task, pr_meta = by_sha[pr_commit_sha]
@@ -508,7 +508,7 @@ class TestLayer1DeterministicContractExtraction(unittest.TestCase):
         out_dir = self.tmp_dir / "mined_go"
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_dir,
-            config=MineConfig(max_tasks=5, rev_range=f"{self.base_sha}..{go_sha}", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, rev_range=f"{self.base_sha}..{go_sha}", strategy="recent"),
         )
         self.assertEqual(len(summary.selected_tasks), 1)
         go_prompt = summary.selected_tasks[0].prompt
@@ -600,7 +600,7 @@ class TestLayer1DeterministicContractExtraction(unittest.TestCase):
         )
         flag_summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "mined_flag_dedup",
-            config=MineConfig(max_tasks=5, rev_range=f"{flag_parent}..{flag_sha}", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, rev_range=f"{flag_parent}..{flag_sha}", strategy="recent"),
         )
         self.assertEqual(len(flag_summary.selected_tasks), 1)
         flag_prompt = flag_summary.selected_tasks[0].prompt
@@ -915,7 +915,7 @@ class TestLayer3PromptReadinessAndGuard(unittest.TestCase):
         out_all = self.tmp_dir / "out_all"
         summary_all = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_all,
-            config=MineConfig(max_tasks=10, strategy="recent"),
+            config=MineConfig(max_tasks=10, min_src_lines=1, strategy="recent"),
         )
         by_sha = {
             m.commit_sha: (t, m)
@@ -951,7 +951,7 @@ class TestLayer3PromptReadinessAndGuard(unittest.TestCase):
         out_req = self.tmp_dir / "out_req"
         summary_req = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_req,
-            config=MineConfig(max_tasks=10, strategy="recent", require_ready=True),
+            config=MineConfig(max_tasks=10, min_src_lines=1, strategy="recent", require_ready=True),
         )
         req_shas = {m.commit_sha for m in summary_req.selected_summaries}
         self.assertEqual(req_shas, {ready_sha, pr_sha})
@@ -969,6 +969,8 @@ class TestLayer3PromptReadinessAndGuard(unittest.TestCase):
                     "--output",
                     str(cli_out),
                     "--require-ready",
+                    "--min-lines",
+                    "1",
                 ]
             )
         self.assertEqual(rc, 0)
@@ -1181,7 +1183,13 @@ class TestLayer3PromptReadinessAndGuard(unittest.TestCase):
         _commit_files(
             self.repo_dir,
             {
-                "src/auto_unready.py": "def auto_val() -> str:\n    return 'configured (not probed)'\n",
+                "src/auto_unready.py": (
+                    "def auto_val() -> str:\n"
+                    "    mode = 'configured (not probed)'\n"
+                    "    prefix = 'status:'\n"
+                    "    label = prefix + mode\n"
+                    "    return mode\n"
+                ),
                 "tests/test_auto_unready.py": (
                     "from src.auto_unready import auto_val\n"
                     "def test_auto_val():\n"
@@ -1543,7 +1551,7 @@ class TestAmendmentA1Calibration(unittest.TestCase):
         )
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "mined_a1_1",
-            config=MineConfig(max_tasks=5, rev_range=f"{self.base_sha}..{ready_sha}", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, rev_range=f"{self.base_sha}..{ready_sha}", strategy="recent"),
         )
         self.assertEqual(len(summary.selected_tasks), 1)
         self.assertEqual(summary.selected_tasks[0].prompt_quality, "ready")
@@ -1602,7 +1610,7 @@ class TestAmendmentA1Calibration(unittest.TestCase):
         out_dir = self.tmp_dir / "mined_a1_2"
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_dir,
-            config=MineConfig(max_tasks=5, rev_range=f"{self.base_sha}..HEAD", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, rev_range=f"{self.base_sha}..HEAD", strategy="recent"),
         )
         by_sha = {m.commit_sha: (t, m) for t, m in zip(summary.selected_tasks, summary.selected_summaries)}
         task, cand = by_sha[branch_sha]

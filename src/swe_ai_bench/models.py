@@ -74,6 +74,12 @@ class TaskSpec:
     test_cmd: list[str] | None = None
     prompt_quality: str = "unknown"
     prompt_gaps: list[str] = field(default_factory=list)
+    difficulty: str = "Medium"
+    effort_score: int = 0
+    recommended_timeout_seconds: int | None = None
+    task_origin: str = "commit"
+    parent_commit: str | None = None
+    slicer_model: str | None = None
 
 
 @dataclass

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import fnmatch
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -15,7 +16,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from swe_ai_bench.models import TaskSpec
+from swe_ai_bench.models import MatrixEntry, TaskSpec
 from swe_ai_bench.sandbox import WorktreeSandbox, _clean_git_env
 
 
@@ -403,7 +404,53 @@ _TEST_ASSERTION_RE = re.compile(
 
 _UNITTEST_IMPORT_RE = re.compile(r"\b(?:import\s+unittest|from\s+unittest\b)")
 _TASK_NUM_RE = re.compile(r"^TASK-(\d+)-")
-_TASK_MINED_SHA_RE = re.compile(r"^TASK-(\d+)-([0-9a-fA-F]{7,40})$")
+_TASK_MINED_SHA_RE = re.compile(r"^TASK-(\d+)-([0-9a-fA-F]{7,40})(?:-s\d+)?$")
+
+DEFAULT_DIFFICULTY_MIX: tuple[int, int, int] = (30, 50, 20)
+DIFFICULTY_TIERS: tuple[str, str, str] = ("Easy", "Medium", "Hard")
+DIFFICULTY_TIMEOUT_SECONDS: dict[str, int] = {"Easy": 300, "Medium": 600, "Hard": 900}
+DEFAULT_SLICE_TOOL: str = "antigravity"
+DEFAULT_SLICE_MODEL: str = "gemini-4-neon-high"
+
+_LANGUAGE_VERBOSITY_FACTOR: dict[str, float] = {
+    "python": 1.0,
+    "ruby": 1.0,
+    "javascript": 1.0,
+    "shell": 1.0,
+    "php": 1.0,
+    "go": 1.3,
+    "typescript": 1.3,
+    "rust": 1.3,
+    "java": 1.3,
+    "kotlin": 1.3,
+    "cpp": 1.3,
+    "csharp": 1.3,
+    "scala": 1.3,
+    "swift": 1.3,
+}
+
+
+def _is_non_bool_int(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int)
+
+
+def parse_difficulty_mix(raw: str) -> tuple[int, int, int]:
+    """Parse comma-separated 'Easy,Medium,Hard' percentage mix summing to 100."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            "--difficulty-mix must be three comma-separated non-negative integers summing to 100 (e.g. '30,50,20')."
+        )
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 3 or any(not p or not re.fullmatch(r"[+-]?[0-9]+", p) for p in parts):
+        raise ValueError(
+            f"Invalid --difficulty-mix {raw!r}; expected three integers summing to 100 (e.g. '30,50,20')."
+        )
+    vals = tuple(int(p) for p in parts)
+    if any(v < 0 for v in vals) or sum(vals) != 100:
+        raise ValueError(
+            f"Invalid --difficulty-mix {raw!r}; percentages must be >= 0 and sum to 100."
+        )
+    return vals  # type: ignore[return-value]
 
 
 @dataclass(frozen=True)
@@ -417,10 +464,20 @@ class MineConfig:
     until: str | None = None
     history_mode: str = "auto"
     strategy: str = "balanced"
-    min_src_lines: int = 1
-    max_src_lines: int = 400
-    max_src_files: int = 10
+    min_src_lines: int = 5
+    max_src_lines: int = 250
+    max_src_files: int = 6
+    max_hunks: int = 24
     min_test_added_lines: int = 1
+    max_test_added_lines: int = 1000
+    difficulty_mix: tuple[int, int, int] | None = DEFAULT_DIFFICULTY_MIX
+    slice_on_shortfall: bool = True
+    slice_tool: str = DEFAULT_SLICE_TOOL
+    slice_model: str = DEFAULT_SLICE_MODEL
+    slice_command_template: str | None = None
+    slice_timeout_seconds: int = 180
+    slice_max_attempts: int = 2
+    slice_max_parents: int = 3
     prompt_hints: str = "dir"
     include_paths: tuple[str, ...] = ()
     exclude_paths: tuple[str, ...] = ()
@@ -453,6 +510,12 @@ class MinedCandidateSummary:
     meta: dict[str, Any]
     prompt_quality: str = "ready"
     prompt_gaps: tuple[str, ...] = ()
+    effort_score: int = 0
+    effective_src_lines: int = 0
+    recommended_timeout_seconds: int = 600
+    task_origin: str = "commit"
+    parent_commit: str | None = None
+    slicer_model: str | None = None
 
 
 @dataclass
@@ -466,6 +529,10 @@ class MiningSummary:
     rejection_counts: dict[str, int] = field(
         default_factory=lambda: {k: 0 for k in REJECTION_REASON_KEYS}
     )
+    difficulty_quotas: dict[str, int] | None = None
+    difficulty_shortfalls: dict[str, int] = field(default_factory=dict)
+    sliced_task_count: int = 0
+    slicer_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -491,11 +558,29 @@ class _CandidateRecord:
     prompt_text: str
     warnings: list[str]
     quality_score: int = 0
+    effort_score: int = 0
+    effective_src_lines: int = 0
+    recommended_timeout_seconds: int = 600
     verified: bool = False
     test_cmd: list[str] | None = None
     prompt_quality: str = "ready"
     prompt_gaps: list[str] = field(default_factory=list)
     prompt_source: str = "mined"
+    prompt_synthesizer: str | None = None
+    task_origin: str = "commit"
+    parent_commit: str | None = None
+    slicer_model: str | None = None
+    slice_index: int | None = None
+
+
+@dataclass(frozen=True)
+class _SliceableParent:
+    commit_sha: str
+    commit_ts: int
+    scan_order: int
+    quality_score: int
+    test_code_files: tuple[str, ...]
+    file_statuses: dict[str, str]
 
 
 def validate_mine_config(config: MineConfig, repo_path: Path) -> None:
@@ -515,20 +600,60 @@ def validate_mine_config(config: MineConfig, repo_path: Path) -> None:
     if git_check.returncode != 0 or git_check.stdout.strip().lower() != "true":
         raise ValueError(f"Path is not a valid Git repository: {repo_path}")
 
-    if config.max_tasks < 1:
+    if not _is_non_bool_int(config.max_tasks) or config.max_tasks < 1:
         raise ValueError("--max-tasks must be >= 1.")
-    if config.max_commits < 1:
+    if not _is_non_bool_int(config.max_commits) or config.max_commits < 1:
         raise ValueError("--max-commits must be >= 1.")
-    if config.min_src_lines < 1:
+    if not _is_non_bool_int(config.min_src_lines) or config.min_src_lines < 1:
         raise ValueError("--min-lines must be >= 1.")
-    if config.max_src_lines < config.min_src_lines:
+    if not _is_non_bool_int(config.max_src_lines) or config.max_src_lines < config.min_src_lines:
         raise ValueError("--max-lines must be >= --min-lines.")
-    if config.max_src_files < 1:
+    if not _is_non_bool_int(config.max_src_files) or config.max_src_files < 1:
         raise ValueError("--max-files must be >= 1.")
-    if config.min_test_added_lines < 1:
+    if not _is_non_bool_int(config.max_hunks) or config.max_hunks < 1:
+        raise ValueError("--max-hunks must be >= 1.")
+    if not _is_non_bool_int(config.min_test_added_lines) or config.min_test_added_lines < 1:
         raise ValueError("--min-test-lines must be >= 1.")
-    if config.verify_timeout < 1:
+    if (
+        not _is_non_bool_int(config.max_test_added_lines)
+        or config.max_test_added_lines < config.min_test_added_lines
+    ):
+        raise ValueError("--max-test-lines must be >= --min-test-lines.")
+    if not _is_non_bool_int(config.verify_timeout) or config.verify_timeout < 1:
         raise ValueError("--verify-timeout must be >= 1.")
+
+    if config.difficulty_mix is not None:
+        if (
+            not isinstance(config.difficulty_mix, tuple)
+            or len(config.difficulty_mix) != 3
+            or any(not _is_non_bool_int(v) or v < 0 for v in config.difficulty_mix)
+            or sum(config.difficulty_mix) != 100
+        ):
+            raise ValueError(
+                "--difficulty-mix must contain three non-negative integers summing to 100."
+            )
+
+    if not _is_non_bool_int(config.slice_timeout_seconds) or not (
+        1 <= config.slice_timeout_seconds <= 86400
+    ):
+        raise ValueError("--slice-timeout must be an integer between 1 and 86400.")
+    if not _is_non_bool_int(config.slice_max_attempts) or not (1 <= config.slice_max_attempts <= 5):
+        raise ValueError("--slice-max-attempts must be an integer between 1 and 5.")
+    if not _is_non_bool_int(config.slice_max_parents) or config.slice_max_parents < 1:
+        raise ValueError("--slice-max-parents must be >= 1.")
+
+    if config.slice_on_shortfall:
+        if not isinstance(config.slice_model, str) or not config.slice_model.strip():
+            raise ValueError("--slice-model must be a non-empty string when slicing is enabled.")
+        from swe_ai_bench.adapters import create_adapter
+
+        create_adapter(
+            MatrixEntry(
+                tool=config.slice_tool,
+                model=config.slice_model,
+                command_template=config.slice_command_template,
+            )
+        )
 
     if config.history_mode not in {"auto", "commits", "merges"}:
         raise ValueError(
@@ -739,6 +864,46 @@ def _extract_files_from_diff(diff_text: str) -> list[str]:
 
     _flush()
     return files
+
+
+def _count_diff_changed_lines_by_file(diff_text: str) -> dict[str, int]:
+    """Count non-header '+' and '-' changed lines per file in a unified git diff."""
+    counts: dict[str, int] = {}
+    in_header = False
+    cur_old: str | None = None
+    cur_new: str | None = None
+    cur_file: str | None = None
+
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_header = True
+            cur_old = None
+            cur_new = None
+            cur_file = None
+            continue
+        if line.startswith("@@ "):
+            in_header = False
+            cur_file = cur_new or cur_old
+            if cur_file:
+                counts.setdefault(cur_file, 0)
+            continue
+        if in_header:
+            if line.startswith("--- "):
+                raw = _unquote_git_path(line[4:])
+                if raw != "/dev/null":
+                    cur_old = raw[2:] if raw.startswith("a/") else raw
+            elif line.startswith("+++ "):
+                raw = _unquote_git_path(line[4:])
+                if raw != "/dev/null":
+                    cur_new = raw[2:] if raw.startswith("b/") else raw
+            continue
+        if cur_file is None:
+            continue
+        if (line.startswith("+") and not line.startswith("+++")) or (
+            line.startswith("-") and not line.startswith("---")
+        ):
+            counts[cur_file] = counts.get(cur_file, 0) + 1
+    return counts
 
 
 def _strip_git_trailers(body: str) -> str:
@@ -1813,15 +1978,126 @@ def _classify_category(
     return "other"
 
 
-def _grade_difficulty(src_lines: int, src_files: list[str], src_diff: str) -> str:
-    hunk_count = sum(1 for ln in src_diff.splitlines() if ln.startswith("@@ "))
-    distinct_dirs = len({str(Path(p).parent) for p in src_files})
+def _grade_difficulty_and_effort(
+    src_lines: int,
+    src_files: list[str],
+    src_diff: str,
+) -> tuple[str, int, int, int]:
+    """Return (difficulty, effort_score, effective_src_lines, recommended_timeout_seconds)."""
     n_files = len(src_files)
-    if src_lines > 100 or n_files >= 4 or (n_files >= 3 and distinct_dirs >= 2):
-        return "Hard"
-    if src_lines <= 25 and n_files == 1 and hunk_count <= 2:
-        return "Easy"
-    return "Medium"
+    if src_lines <= 0:
+        return ("Easy", 0, 0, DIFFICULTY_TIMEOUT_SECONDS["Easy"])
+
+    if src_diff.strip():
+        per_file_lines = _count_diff_changed_lines_by_file(src_diff)
+        hunk_count = sum(1 for ln in src_diff.splitlines() if ln.startswith("@@ "))
+    else:
+        per_file_lines = {}
+        hunk_count = 1
+
+    if per_file_lines:
+        raw_effective = 0.0
+        accounted = 0
+        for p in src_files:
+            flines = per_file_lines.get(p, 0)
+            accounted += flines
+            factor = _LANGUAGE_VERBOSITY_FACTOR.get(_language_for_path(p) or "", 1.0)
+            raw_effective += flines / factor
+        if accounted == 0:
+            factors = [_LANGUAGE_VERBOSITY_FACTOR.get(_language_for_path(p) or "", 1.0) for p in src_files]
+            mean_factor = (sum(factors) / len(factors)) if factors else 1.0
+            raw_effective = src_lines / mean_factor
+        effective_src_lines = max(1, round(raw_effective))
+    else:
+        factors = [_LANGUAGE_VERBOSITY_FACTOR.get(_language_for_path(p) or "", 1.0) for p in src_files]
+        mean_factor = (sum(factors) / len(factors)) if factors else 1.0
+        effective_src_lines = max(1, round(src_lines / mean_factor))
+
+    distinct_dirs = len({str(Path(p).parent) for p in src_files}) if src_files else 1
+    effort_score = int(
+        round(
+            min(
+                100.0,
+                (
+                    0.45 * min(1.5, effective_src_lines / 120.0)
+                    + 0.25 * min(1.5, max(0, n_files - 1) / 3.0)
+                    + 0.20 * min(1.5, max(0, hunk_count - 1) / 13.0)
+                    + 0.10 * min(1.5, max(0, distinct_dirs - 1) / 2.0)
+                )
+                * 100.0,
+            )
+        )
+    )
+
+    if effort_score <= 30 and effective_src_lines <= 45 and n_files <= 2 and hunk_count <= 5:
+        difficulty = "Easy"
+    elif effort_score <= 70 and effective_src_lines <= 120 and n_files <= 4 and hunk_count <= 14:
+        difficulty = "Medium"
+    else:
+        difficulty = "Hard"
+
+    return (
+        difficulty,
+        effort_score,
+        effective_src_lines,
+        DIFFICULTY_TIMEOUT_SECONDS[difficulty],
+    )
+
+
+def _grade_difficulty(src_lines: int, src_files: list[str], src_diff: str) -> str:
+    difficulty, _score, _eff, _timeout = _grade_difficulty_and_effort(src_lines, src_files, src_diff)
+    return difficulty
+
+
+def compute_difficulty_quotas(
+    max_tasks: int,
+    strategy: str,
+    difficulty_mix: tuple[int, int, int] | None,
+) -> dict[str, int] | None:
+    """Allocate per-tier quotas via Hamilton Largest Remainder when max_tasks > 3 and balanced."""
+    if max_tasks <= 3 or strategy != "balanced" or difficulty_mix is None:
+        return None
+    pct_e, pct_m, pct_h = difficulty_mix
+    raw = {
+        "Easy": max_tasks * pct_e / 100.0,
+        "Medium": max_tasks * pct_m / 100.0,
+        "Hard": max_tasks * pct_h / 100.0,
+    }
+    allocated = {tier: math.floor(val) for tier, val in raw.items()}
+    if pct_e == 0 and pct_m == 0:
+        hard_cap = max_tasks
+    else:
+        hard_rem = raw["Hard"] - math.floor(raw["Hard"])
+        hard_cap = min(max_tasks, math.floor(raw["Hard"]) + (1 if (pct_h > 0 and hard_rem >= 0.5) else 0))
+
+    pct_map = {"Easy": pct_e, "Medium": pct_m, "Hard": pct_h}
+    remaining = max_tasks - sum(allocated.values())
+    tie_priority = {"Medium": 2, "Easy": 1, "Hard": 0}
+    awarded: set[str] = set()
+    while remaining > 0:
+        eligible = [
+            tier
+            for tier in ("Medium", "Easy", "Hard")
+            if tier not in awarded
+            and pct_map[tier] > 0
+            and not (tier == "Hard" and not (pct_e == 0 and pct_m == 0) and allocated["Hard"] >= hard_cap)
+        ]
+        if not eligible:
+            eligible = [
+                tier
+                for tier in ("Medium", "Easy", "Hard")
+                if not (tier == "Hard" and not (pct_e == 0 and pct_m == 0) and allocated["Hard"] >= hard_cap)
+            ]
+        if not eligible:
+            eligible = ["Hard"]
+        best_tier = max(
+            eligible,
+            key=lambda tier: (round(raw[tier] - math.floor(raw[tier]), 12), tie_priority[tier]),
+        )
+        allocated[best_tier] += 1
+        awarded.add(best_tier)
+        remaining -= 1
+    return allocated
 
 
 def _score_candidate(rec: _CandidateRecord) -> int:
@@ -1898,6 +2174,72 @@ def _select_candidates(
     remaining = [c for c in candidates if c.commit_sha not in used_shas]
     remaining.sort(key=lambda c: (-c.quality_score, -c.commit_ts, c.scan_order))
     selected.extend(remaining)
+    return selected
+
+
+def _fill_tier_quota(
+    tier_candidates: list[_CandidateRecord],
+    quota: int,
+    *,
+    used_src_files: set[str],
+    seen_dirs: set[str],
+    verify_fn: Any = None,
+) -> list[_CandidateRecord]:
+    """Select up to `quota` candidates within a single tier preserving category & path diversity."""
+    if quota <= 0 or not tier_candidates:
+        return []
+    bucket_order = ("bugfix", "feature", "refactor", "other")
+    by_cat: dict[str, list[_CandidateRecord]] = {k: [] for k in bucket_order}
+    for cand in tier_candidates:
+        by_cat.get(cand.category, by_cat["other"]).append(cand)
+
+    selected: list[_CandidateRecord] = []
+    excluded_shas: set[str] = set()
+
+    while len(selected) < quota:
+        picked_in_round = False
+        for cat in bucket_order:
+            if len(selected) >= quota:
+                break
+            while len(selected) < quota:
+                pool = [
+                    c
+                    for c in by_cat[cat]
+                    if c.commit_sha not in excluded_shas
+                    and set(c.src_files).isdisjoint(used_src_files)
+                ]
+                if not pool:
+                    break
+                best = max(
+                    pool,
+                    key=lambda c: (
+                        int(bool({str(Path(p).parent) for p in c.src_files} - seen_dirs)),
+                        c.quality_score,
+                        c.commit_ts,
+                        -c.scan_order,
+                    ),
+                )
+                excluded_shas.add(best.commit_sha)
+                if verify_fn is None or verify_fn(best):
+                    selected.append(best)
+                    used_src_files.update(best.src_files)
+                    seen_dirs.update(str(Path(p).parent) for p in best.src_files)
+                    picked_in_round = True
+                    break
+        if not picked_in_round:
+            break
+
+    if len(selected) < quota:
+        remaining = [c for c in tier_candidates if c.commit_sha not in excluded_shas]
+        remaining.sort(key=lambda c: (-c.quality_score, -c.commit_ts, c.scan_order))
+        for cand in remaining:
+            if len(selected) >= quota:
+                break
+            excluded_shas.add(cand.commit_sha)
+            if verify_fn is None or verify_fn(cand):
+                selected.append(cand)
+                used_src_files.update(cand.src_files)
+                seen_dirs.update(str(Path(p).parent) for p in cand.src_files)
     return selected
 
 
@@ -2200,6 +2542,12 @@ class TaskLoader:
 
             prompt_quality = "unknown"
             prompt_gaps: list[str] = []
+            difficulty = "Medium"
+            effort_score = 0
+            recommended_timeout_seconds: int | None = None
+            task_origin = "commit"
+            parent_commit: str | None = None
+            slicer_model: str | None = None
             meta_file = entry / "meta.json"
             if meta_file.is_file():
                 try:
@@ -2213,6 +2561,24 @@ class TaskLoader:
                     raw_gaps = meta_obj.get("prompt_gaps")
                     if isinstance(raw_gaps, list):
                         prompt_gaps = [str(item) for item in raw_gaps]
+                    raw_diff = meta_obj.get("difficulty")
+                    if raw_diff in DIFFICULTY_TIERS:
+                        difficulty = str(raw_diff)
+                    raw_effort = meta_obj.get("effort_score")
+                    if _is_non_bool_int(raw_effort) and 0 <= raw_effort <= 100:
+                        effort_score = raw_effort
+                    raw_timeout = meta_obj.get("recommended_timeout_seconds")
+                    if _is_non_bool_int(raw_timeout) and 1 <= raw_timeout <= 86400:
+                        recommended_timeout_seconds = raw_timeout
+                    raw_origin = meta_obj.get("task_origin")
+                    if raw_origin in ("commit", "sliced_commit"):
+                        task_origin = str(raw_origin)
+                    raw_parent = meta_obj.get("parent_commit")
+                    if isinstance(raw_parent, str) and raw_parent.strip():
+                        parent_commit = raw_parent.strip()
+                    raw_slicer_model = meta_obj.get("slicer_model")
+                    if isinstance(raw_slicer_model, str) and raw_slicer_model.strip():
+                        slicer_model = raw_slicer_model.strip()
 
             tasks.append(
                 TaskSpec(
@@ -2226,6 +2592,12 @@ class TaskLoader:
                     test_cmd=per_task_cmd,
                     prompt_quality=prompt_quality,
                     prompt_gaps=prompt_gaps,
+                    difficulty=difficulty,
+                    effort_score=effort_score,
+                    recommended_timeout_seconds=recommended_timeout_seconds,
+                    task_origin=task_origin,
+                    parent_commit=parent_commit,
+                    slicer_model=slicer_model,
                 )
             )
         return tasks
@@ -2240,6 +2612,9 @@ def _build_mined_meta(
     test_files: list[str],
     *,
     difficulty: str = "Medium",
+    effort_score: int = 0,
+    effective_src_lines: int = 0,
+    recommended_timeout_seconds: int = 600,
     category: str = "other",
     commit_sha: str = "",
     verified: bool = False,
@@ -2248,6 +2623,9 @@ def _build_mined_meta(
     prompt_gaps: list[str] | None = None,
     prompt_source: str = "mined",
     prompt_synthesizer: str | None = None,
+    task_origin: str = "commit",
+    parent_commit: str | None = None,
+    slicer_model: str | None = None,
 ) -> dict[str, Any]:
     title = " ".join(subject.split()) or task_id
     if len(title) > 120:
@@ -2286,6 +2664,9 @@ def _build_mined_meta(
         "short_id": f"TASK-{idx:03d}",
         "title": title,
         "difficulty": difficulty,
+        "effort_score": int(effort_score),
+        "effective_src_lines": int(effective_src_lines),
+        "recommended_timeout_seconds": int(recommended_timeout_seconds),
         "summary": summary,
         "criteria": criteria,
         "files": files,
@@ -2297,6 +2678,9 @@ def _build_mined_meta(
         "prompt_gaps": list(prompt_gaps or []),
         "prompt_source": prompt_source,
         "prompt_synthesizer": prompt_synthesizer,
+        "task_origin": task_origin,
+        "parent_commit": parent_commit,
+        "slicer_model": slicer_model,
     }
 
 
@@ -2393,6 +2777,7 @@ class GitTaskMiner:
         git_env: dict[str, str],
         existing_shas: set[str],
         rejection_counts: dict[str, int],
+        sliceable_parents: list[_SliceableParent] | None = None,
     ) -> _CandidateRecord | None:
         # Gate 1: root_commit
         if not parents_str:
@@ -2510,19 +2895,55 @@ class GitTaskMiner:
             rejection_counts["binary_or_empty_diff"] += 1
             return None
 
+        difficulty, effort_score, effective_src_lines, recommended_timeout = (
+            _grade_difficulty_and_effort(src_lines, src_files, src_diff)
+        )
+        hunk_count = sum(1 for ln in src_diff.splitlines() if ln.startswith("@@ "))
+        test_added_lines = _count_test_added_code_lines(test_code_diff)
+
+        is_sliceable_parent = (
+            sliceable_parents is not None
+            and test_added_lines >= config.min_test_added_lines
+            and 60 <= src_lines <= 1200
+            and (
+                src_lines > config.max_src_lines
+                or effective_src_lines > config.max_src_lines
+                or hunk_count >= 2
+                or len(src_files) >= 2
+            )
+        )
+
         # Gate 11: size_bounds
         if (
             src_lines < config.min_src_lines
-            or src_lines > config.max_src_lines
+            or effective_src_lines > config.max_src_lines
             or len(src_files) > config.max_src_files
+            or hunk_count > config.max_hunks
         ):
+            if is_sliceable_parent and sliceable_parents is not None:
+                p_cat = _classify_category(subject, "", src_files, file_statuses)
+                p_score = 50 + (10 if p_cat != "other" else 0) + (5 if noise_file_count == 0 else 0)
+                if test_added_lines >= 5 and _TEST_ASSERTION_RE.search(test_code_diff):
+                    p_score += 10
+                sliceable_parents.append(
+                    _SliceableParent(
+                        commit_sha=commit_sha,
+                        commit_ts=commit_ts,
+                        scan_order=scan_order,
+                        quality_score=p_score,
+                        test_code_files=tuple(test_code_files),
+                        file_statuses=dict(file_statuses),
+                    )
+                )
             rejection_counts["size_bounds"] += 1
             return None
 
-        # Gate 12: no_test_additions
-        test_added_lines = _count_test_added_code_lines(test_code_diff)
+        # Gate 12: no_test_additions & max_test_added_lines
         if test_added_lines < config.min_test_added_lines:
             rejection_counts["no_test_additions"] += 1
+            return None
+        if test_added_lines > config.max_test_added_lines:
+            rejection_counts["size_bounds"] += 1
             return None
 
         # Build prompt, extract interfaces, grade taxonomy & quality score
@@ -2585,7 +3006,6 @@ class GitTaskMiner:
             return None
 
         category = _classify_category(subject, stripped_body, src_files, file_statuses)
-        difficulty = _grade_difficulty(src_lines, src_files, src_diff)
 
         rec = _CandidateRecord(
             commit_sha=commit_sha,
@@ -2608,11 +3028,25 @@ class GitTaskMiner:
             difficulty=difficulty,
             prompt_text=prompt_text,
             warnings=warnings,
+            effort_score=effort_score,
+            effective_src_lines=effective_src_lines,
+            recommended_timeout_seconds=recommended_timeout,
             prompt_quality=prompt_quality,
             prompt_gaps=prompt_gaps,
             prompt_source=prompt_source,
         )
         rec.quality_score = _score_candidate(rec)
+        if is_sliceable_parent and sliceable_parents is not None:
+            sliceable_parents.append(
+                _SliceableParent(
+                    commit_sha=commit_sha,
+                    commit_ts=commit_ts,
+                    scan_order=scan_order,
+                    quality_score=rec.quality_score,
+                    test_code_files=tuple(test_code_files),
+                    file_statuses=dict(file_statuses),
+                )
+            )
         return rec
 
     def _verify_candidate_in_worktree(
@@ -2691,7 +3125,10 @@ class GitTaskMiner:
         accepted_shas: set[str] = set()
         seen_diff_fingerprints: set[str] = set()
         candidates: list[_CandidateRecord] = []
+        sliceable_parents: list[_SliceableParent] = []
         scan_order = 0
+
+        quotas = compute_difficulty_quotas(cfg.max_tasks, cfg.strategy, cfg.difficulty_mix)
 
         def _process_rows(rows: list[tuple[str, str, int, str]]) -> None:
             nonlocal scan_order
@@ -2716,6 +3153,7 @@ class GitTaskMiner:
                     git_env=git_env,
                     existing_shas=existing_shas,
                     rejection_counts=rejection_counts,
+                    sliceable_parents=sliceable_parents,
                 )
                 scan_order += 1
                 if rec is not None:
@@ -2728,29 +3166,182 @@ class GitTaskMiner:
                     accepted_shas.add(commit_sha)
                     candidates.append(rec)
 
+        def _needs_auto_merge_fallback() -> bool:
+            if len(candidates) < cfg.max_tasks:
+                return True
+            if quotas is None:
+                return False
+            tier_counts = {t: 0 for t in DIFFICULTY_TIERS}
+            for cand in candidates:
+                tier_counts[cand.difficulty] = tier_counts.get(cand.difficulty, 0) + 1
+            return any(tier_counts[t] < quotas[t] for t in DIFFICULTY_TIERS)
+
         if cfg.history_mode == "merges":
             _process_rows(self._scan_commits(cfg, git_env, merges_only=True))
         elif cfg.history_mode == "commits":
             _process_rows(self._scan_commits(cfg, git_env, merges_only=False))
         else:
             _process_rows(self._scan_commits(cfg, git_env, merges_only=False))
-            if len(candidates) < cfg.max_tasks:
+            if _needs_auto_merge_fallback():
                 _process_rows(self._scan_commits(cfg, git_env, merges_only=True))
 
-        prioritized = _select_candidates(candidates, cfg.strategy)
         effective_verify = cfg.verify or (cfg.verify_cmd is not None)
+        verify_fn = (
+            (lambda c: self._verify_candidate_in_worktree(c, cfg, git_env, rejection_counts))
+            if effective_verify
+            else None
+        )
 
         selected_records: list[_CandidateRecord] = []
-        if effective_verify:
-            for rec in prioritized:
-                if len(selected_records) >= cfg.max_tasks:
-                    break
-                if self._verify_candidate_in_worktree(rec, cfg, git_env, rejection_counts):
-                    selected_records.append(rec)
+        difficulty_shortfalls: dict[str, int] = {}
+        sliced_task_count = 0
+        slicer_warnings: list[str] = []
+
+        if quotas is None:
+            prioritized = _select_candidates(candidates, cfg.strategy)
+            if verify_fn is not None:
+                for rec in prioritized:
+                    if len(selected_records) >= cfg.max_tasks:
+                        break
+                    if verify_fn(rec):
+                        selected_records.append(rec)
+            else:
+                selected_records = prioritized[: cfg.max_tasks]
         else:
-            selected_records = prioritized[: cfg.max_tasks]
-            if cfg.auto_test_cmd:
-                for rec in selected_records:
+            by_tier: dict[str, list[_CandidateRecord]] = {t: [] for t in DIFFICULTY_TIERS}
+            for cand in candidates:
+                by_tier.get(cand.difficulty, by_tier["Medium"]).append(cand)
+            used_src_files: set[str] = set()
+            seen_dirs: set[str] = set()
+            tier_counts_sel: dict[str, int] = {t: 0 for t in DIFFICULTY_TIERS}
+            for tier in DIFFICULTY_TIERS:
+                picked = _fill_tier_quota(
+                    by_tier[tier],
+                    quotas[tier],
+                    used_src_files=used_src_files,
+                    seen_dirs=seen_dirs,
+                    verify_fn=verify_fn,
+                )
+                selected_records.extend(picked)
+                tier_counts_sel[tier] = len(picked)
+
+            remaining_shortfall = {
+                t: quotas[t] - tier_counts_sel[t]
+                for t in ("Easy", "Medium")
+                if quotas[t] > tier_counts_sel[t]
+            }
+            if (
+                remaining_shortfall
+                and cfg.slice_on_shortfall
+                and not cfg.dry_run
+                and cfg.min_src_lines <= 120
+                and sliceable_parents
+            ):
+                from swe_ai_bench.slicer import CommitSlicer, SliceConfig
+
+                selected_shas = {r.commit_sha for r in selected_records}
+                seen_parent_shas: set[str] = set()
+                eligible_parents: list[_SliceableParent] = []
+                for p in sorted(
+                    sliceable_parents,
+                    key=lambda item: (-item.quality_score, -item.commit_ts, item.scan_order),
+                ):
+                    if p.commit_sha in selected_shas or p.commit_sha in seen_parent_shas:
+                        continue
+                    seen_parent_shas.add(p.commit_sha)
+                    eligible_parents.append(p)
+                    if len(eligible_parents) >= cfg.slice_max_parents:
+                        break
+
+                if eligible_parents:
+                    slicer = CommitSlicer(self.repo_path)
+                    per_parent_k: dict[str, int] = {}
+                    for parent in eligible_parents:
+                        needed_tiers = tuple(
+                            t for t in ("Easy", "Medium") if remaining_shortfall.get(t, 0) > 0
+                        )
+                        if not needed_tiers:
+                            break
+                        slice_cfg = SliceConfig(
+                            tool=cfg.slice_tool,
+                            model=cfg.slice_model,
+                            command_template=cfg.slice_command_template,
+                            timeout_seconds=cfg.slice_timeout_seconds,
+                            max_attempts=cfg.slice_max_attempts,
+                            max_slices_per_commit=min(5, sum(remaining_shortfall.values())),
+                            target_difficulties=needed_tiers,
+                            verify_cmd=cfg.verify_cmd,
+                            verify_timeout=cfg.verify_timeout,
+                            dry_run=False,
+                            overwrite=cfg.overwrite,
+                            min_src_lines=cfg.min_src_lines,
+                            max_src_lines=120,
+                            max_src_files=min(cfg.max_src_files, 4),
+                            max_hunks=min(cfg.max_hunks, 14),
+                            max_test_added_lines=cfg.max_test_added_lines,
+                        )
+                        try:
+                            sl_summary = slicer.slice_commit(parent.commit_sha, None, slice_cfg)
+                        except Exception as exc:
+                            slicer_warnings.append(
+                                f"Shortfall slicer skipped {parent.commit_sha[:7]}: {exc}"
+                            )
+                            continue
+                        slicer_warnings.extend(sl_summary.warnings)
+                        for sl in sl_summary.slices:
+                            if remaining_shortfall.get(sl.difficulty, 0) <= 0:
+                                continue
+                            remaining_shortfall[sl.difficulty] -= 1
+                            tier_counts_sel[sl.difficulty] += 1
+                            sliced_task_count += 1
+                            k_idx = per_parent_k.get(sl.parent_sha, 0) + 1
+                            per_parent_k[sl.parent_sha] = k_idx
+                            selected_records.append(
+                                _CandidateRecord(
+                                    commit_sha=sl.parent_sha,
+                                    parent_sha=sl.parent_parent_sha,
+                                    commit_ts=parent.commit_ts,
+                                    scan_order=parent.scan_order,
+                                    subject=sl.title,
+                                    stripped_body="",
+                                    src_files=list(sl.src_files),
+                                    test_code_files=list(sl.test_code_files),
+                                    test_support_files=[],
+                                    file_statuses=dict(parent.file_statuses),
+                                    src_diff=sl.src_diff,
+                                    test_diff=sl.test_diff,
+                                    test_code_diff=sl.test_diff,
+                                    src_lines=sl.src_lines,
+                                    test_added_lines=sl.test_added_lines,
+                                    noise_file_count=0,
+                                    category=sl.category,
+                                    difficulty=sl.difficulty,
+                                    prompt_text=sl.prompt_md,
+                                    warnings=[],
+                                    effort_score=sl.effort_score,
+                                    effective_src_lines=sl.effective_src_lines,
+                                    recommended_timeout_seconds=sl.recommended_timeout_seconds,
+                                    verified=True,
+                                    test_cmd=list(sl.test_cmd) if sl.test_cmd is not None else None,
+                                    prompt_quality="ready",
+                                    prompt_gaps=[],
+                                    prompt_source="sliced",
+                                    prompt_synthesizer=sl.slicer_model,
+                                    task_origin="sliced_commit",
+                                    parent_commit=sl.parent_sha,
+                                    slicer_model=sl.slicer_model,
+                                    slice_index=k_idx,
+                                )
+                            )
+
+            for tier in DIFFICULTY_TIERS:
+                deficit = quotas[tier] - tier_counts_sel[tier]
+                if deficit > 0:
+                    difficulty_shortfalls[tier] = deficit
+
+        if not effective_verify and cfg.auto_test_cmd:
+            for rec in selected_records:
+                if rec.test_cmd is None:
                     rec.test_cmd = _infer_test_cmd(
                         self.repo_path,
                         rec.commit_sha,
@@ -2774,7 +3365,11 @@ class GitTaskMiner:
 
         for offset, rec in enumerate(selected_records):
             idx = start_idx + offset
-            task_id = f"TASK-{idx:03d}-{rec.commit_sha[:7]}"
+            task_id = (
+                f"TASK-{idx:03d}-{rec.commit_sha[:7]}-s{rec.slice_index}"
+                if rec.slice_index is not None
+                else f"TASK-{idx:03d}-{rec.commit_sha[:7]}"
+            )
             meta_payload = _build_mined_meta(
                 idx=idx,
                 task_id=task_id,
@@ -2783,6 +3378,9 @@ class GitTaskMiner:
                 src_files=rec.src_files,
                 test_files=rec.test_code_files,
                 difficulty=rec.difficulty,
+                effort_score=rec.effort_score,
+                effective_src_lines=rec.effective_src_lines,
+                recommended_timeout_seconds=rec.recommended_timeout_seconds,
                 category=rec.category,
                 commit_sha=rec.commit_sha,
                 verified=rec.verified,
@@ -2790,7 +3388,10 @@ class GitTaskMiner:
                 prompt_quality=rec.prompt_quality,
                 prompt_gaps=rec.prompt_gaps,
                 prompt_source=rec.prompt_source,
-                prompt_synthesizer=None,
+                prompt_synthesizer=rec.prompt_synthesizer,
+                task_origin=rec.task_origin,
+                parent_commit=rec.parent_commit,
+                slicer_model=rec.slicer_model,
             )
 
             test_patch_path: Path | None = None
@@ -2824,6 +3425,12 @@ class GitTaskMiner:
                     test_cmd=list(rec.test_cmd) if rec.test_cmd is not None else None,
                     prompt_quality=rec.prompt_quality,
                     prompt_gaps=list(rec.prompt_gaps),
+                    difficulty=rec.difficulty,
+                    effort_score=rec.effort_score,
+                    recommended_timeout_seconds=rec.recommended_timeout_seconds,
+                    task_origin=rec.task_origin,
+                    parent_commit=rec.parent_commit,
+                    slicer_model=rec.slicer_model,
                 )
             )
             selected_summaries.append(
@@ -2840,6 +3447,12 @@ class GitTaskMiner:
                     meta=meta_payload,
                     prompt_quality=rec.prompt_quality,
                     prompt_gaps=tuple(rec.prompt_gaps),
+                    effort_score=rec.effort_score,
+                    effective_src_lines=rec.effective_src_lines,
+                    recommended_timeout_seconds=rec.recommended_timeout_seconds,
+                    task_origin=rec.task_origin,
+                    parent_commit=rec.parent_commit,
+                    slicer_model=rec.slicer_model,
                 )
             )
 
@@ -2849,6 +3462,10 @@ class GitTaskMiner:
             selected_tasks=selected_tasks,
             selected_summaries=selected_summaries,
             rejection_counts=rejection_counts,
+            difficulty_quotas=quotas,
+            difficulty_shortfalls=difficulty_shortfalls,
+            sliced_task_count=sliced_task_count,
+            slicer_warnings=slicer_warnings,
         )
 
     def mine_tasks(

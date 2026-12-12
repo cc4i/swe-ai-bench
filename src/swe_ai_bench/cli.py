@@ -11,6 +11,8 @@ import shlex
 import sys
 
 from swe_ai_bench.miner import (
+    DEFAULT_SLICE_MODEL,
+    DEFAULT_SLICE_TOOL,
     GitTaskMiner,
     MineConfig,
     MiningSummary,
@@ -18,6 +20,7 @@ from swe_ai_bench.miner import (
     assess_suite_readiness,
     format_readiness_warning,
     init_task_scaffold,
+    parse_difficulty_mix,
 )
 from swe_ai_bench.models import MatrixEntry
 from swe_ai_bench.refiner import (
@@ -34,6 +37,7 @@ from swe_ai_bench.report import (
     rescore_records,
 )
 from swe_ai_bench.runner import BenchmarkOrchestrator
+from swe_ai_bench.slicer import CommitSlicer, SliceConfig, SliceSummary, validate_slice_config
 
 
 DEFAULT_MATRIX = [
@@ -269,6 +273,15 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
     return entries
 
 
+def _coerce_timeout_cli_value(raw: str) -> int | str:
+    s = raw.strip()
+    if s == "auto":
+        return "auto"
+    if re.fullmatch(r"[+-]?[0-9]+", s):
+        return int(s)
+    return s
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swe-ai-bench",
@@ -306,10 +319,41 @@ def build_parser() -> argparse.ArgumentParser:
         default="balanced",
         help="Task selection strategy: balanced (stratified diversity) or recent (chronological)",
     )
-    p_mine.add_argument("--min-lines", type=int, default=1, help="Minimum changed production source lines")
-    p_mine.add_argument("--max-lines", type=int, default=400, help="Maximum changed production source lines")
-    p_mine.add_argument("--max-files", type=int, default=10, help="Maximum changed production source files")
+    p_mine.add_argument("--min-lines", type=int, default=5, help="Minimum changed production source lines")
+    p_mine.add_argument(
+        "--max-lines",
+        type=int,
+        default=250,
+        help="Maximum effective (language-normalized) changed production source lines",
+    )
+    p_mine.add_argument("--max-files", type=int, default=6, help="Maximum changed production source files")
+    p_mine.add_argument("--max-hunks", type=int, default=24, help="Maximum diff hunks across production source files")
     p_mine.add_argument("--min-test-lines", type=int, default=1, help="Minimum added non-comment test code lines")
+    p_mine.add_argument("--max-test-lines", type=int, default=1000, help="Maximum added non-comment test code lines")
+    p_mine.add_argument(
+        "--difficulty-mix",
+        default="30,50,20",
+        help="Comma-separated Easy,Medium,Hard percentage mix summing to 100 (enforced when --max-tasks > 3 and strategy=balanced)",
+    )
+    p_mine.add_argument(
+        "--slice-on-shortfall",
+        dest="slice_on_shortfall",
+        action="store_true",
+        default=True,
+        help="Invoke isolated LLM commit slicing automatically when Easy/Medium quotas fall short (default)",
+    )
+    p_mine.add_argument(
+        "--no-slice",
+        dest="slice_on_shortfall",
+        action="store_false",
+        help="Disable LLM commit slicing on quota shortfalls (deterministic, zero LLM cost)",
+    )
+    p_mine.add_argument("--slice-tool", default=DEFAULT_SLICE_TOOL, help=f"Slicer agent tool (default: {DEFAULT_SLICE_TOOL})")
+    p_mine.add_argument("--slice-model", default=DEFAULT_SLICE_MODEL, help=f"Slicer agent model (default: {DEFAULT_SLICE_MODEL})")
+    p_mine.add_argument("--slice-command-template", default=None, help="Optional command template for custom/template slicer")
+    p_mine.add_argument("--slice-timeout", type=int, default=180, help="Per-attempt slicer timeout in seconds (1..86400)")
+    p_mine.add_argument("--slice-max-attempts", type=int, default=2, help="Max slicer attempts per parent commit (1..5)")
+    p_mine.add_argument("--slice-max-parents", type=int, default=3, help="Max oversized parent commits to attempt slicing per run")
     p_mine.add_argument(
         "--prompt-hints",
         choices=("dir", "none", "files"),
@@ -409,7 +453,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification test command to run in worktree",
     )
     p_run.add_argument("--lint-cmd", default=None, help="Optional linter command")
-    p_run.add_argument("--timeout", type=int, default=600, help="Per-run timeout in seconds (1..86400)")
+    p_run.add_argument(
+        "--timeout",
+        type=_coerce_timeout_cli_value,
+        default=600,
+        help="Per-run timeout in seconds (1..86400) or 'auto' for per-task difficulty budgets (300/600/900)",
+    )
     p_run.add_argument(
         "--repeats",
         type=int,
@@ -573,6 +622,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit 1 if any attempted task fails (even when other tasks succeed)",
     )
 
+    # 7. slice-tasks
+    p_slice = sub.add_parser(
+        "slice-tasks",
+        help="Decompose a multi-concern commit into verified Easy/Medium benchmark slices using an isolated CLI agent",
+    )
+    p_slice.add_argument("--repo", type=Path, required=True, help="Target Git repository path")
+    p_slice.add_argument("--commit", required=True, help="Target commit SHA/ref to decompose")
+    p_slice.add_argument("--output", type=Path, default=Path(".evals/tasks"), help="Output tasks directory")
+    p_slice.add_argument(
+        "--target-difficulty",
+        choices=("auto", "Easy", "Medium"),
+        default="auto",
+        help="Allowed slice difficulty tiers: auto (Easy or Medium), Easy, or Medium",
+    )
+    p_slice.add_argument("--max-slices", type=int, default=3, help="Maximum slices to extract per commit (1..10)")
+    p_slice.add_argument("--tool", default=DEFAULT_SLICE_TOOL, help=f"Slicer coding agent tool (default: {DEFAULT_SLICE_TOOL})")
+    p_slice.add_argument("--model", default=DEFAULT_SLICE_MODEL, help=f"Slicer model name (default: {DEFAULT_SLICE_MODEL})")
+    p_slice.add_argument("--command-template", default=None, help="Optional command template for custom/template slicer")
+    p_slice.add_argument("--timeout", type=int, default=180, help="Per-attempt slicer timeout in seconds (1..86400)")
+    p_slice.add_argument("--max-attempts", type=int, default=2, help="Max verification-feedback attempts (1..5)")
+    p_slice.add_argument("--verify-cmd", default=None, help="Explicit verification command (tokenized with shlex.split)")
+    p_slice.add_argument("--verify-timeout", type=int, default=120, help="Per-check verification timeout in seconds (1..3600)")
+    p_slice.add_argument("--dry-run", action="store_true", default=False, help="Validate commit and config without calling slicer or writing files")
+    p_slice.add_argument("--overwrite", action="store_true", default=False, help="Overwrite previously sliced folders for this parent commit")
+
     return parser
 
 
@@ -705,6 +779,45 @@ def _format_mining_summary(
         lines.append("Rejections:")
         for reason, count in nonzero_rejects:
             lines.append(f"  - {reason}: {count}")
+    if summary.difficulty_quotas is not None:
+        lines.append(f"Difficulty quotas: {summary.difficulty_quotas}")
+    if summary.sliced_task_count > 0:
+        lines.append(f"Sliced shortfall tasks added: {summary.sliced_task_count}")
+    if summary.difficulty_shortfalls:
+        short_str = ", ".join(f"{k}={v}" for k, v in summary.difficulty_shortfalls.items())
+        lines.append(f"Difficulty shortfalls (unmet quota): {short_str}")
+    if summary.slicer_warnings:
+        lines.append("Slicer warnings:")
+        for warn in summary.slicer_warnings:
+            lines.append(f"  - {warn}")
+    return "\n".join(lines)
+
+
+def _format_slice_summary(
+    summary: SliceSummary, repo: Path, output: Path, dry_run: bool
+) -> str:
+    lines: list[str] = []
+    if dry_run:
+        lines.append(
+            f"[DRY RUN] Commit {summary.parent_commit[:7]} in {repo} is valid for slicing (output target: {output})"
+        )
+    else:
+        lines.append(
+            f"Sliced {len(summary.slices)} task(s) from {summary.parent_commit[:7]} into {output}"
+        )
+    for sl in summary.slices:
+        lines.append(
+            f"  {sl.slice_id} | {sl.category} | {sl.difficulty} (effort={sl.effort_score}) | "
+            f"{len(sl.src_files)}f/{sl.effective_src_lines}effL | {sl.recommended_timeout_seconds}s"
+        )
+    if summary.rejected_reasons:
+        lines.append("Rejections:")
+        for reason, count in sorted(summary.rejected_reasons.items()):
+            lines.append(f"  - {reason}: {count}")
+    if summary.warnings:
+        lines.append("Warnings:")
+        for warn in summary.warnings:
+            lines.append(f"  - {warn}")
     return "\n".join(lines)
 
 
@@ -752,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
             verify_cmd_tuple: tuple[str, ...] | None = None
             if args.verify_cmd is not None:
                 verify_cmd_tuple = tuple(shlex.split(args.verify_cmd))
+            mix_tuple = parse_difficulty_mix(args.difficulty_mix)
             cfg = MineConfig(
                 max_tasks=args.max_tasks,
                 max_commits=args.max_commits,
@@ -763,7 +877,17 @@ def main(argv: list[str] | None = None) -> int:
                 min_src_lines=args.min_lines,
                 max_src_lines=args.max_lines,
                 max_src_files=args.max_files,
+                max_hunks=args.max_hunks,
                 min_test_added_lines=args.min_test_lines,
+                max_test_added_lines=args.max_test_lines,
+                difficulty_mix=mix_tuple,
+                slice_on_shortfall=args.slice_on_shortfall,
+                slice_tool=args.slice_tool,
+                slice_model=args.slice_model,
+                slice_command_template=args.slice_command_template,
+                slice_timeout_seconds=args.slice_timeout,
+                slice_max_attempts=args.slice_max_attempts,
+                slice_max_parents=args.slice_max_parents,
                 prompt_hints=args.prompt_hints,
                 include_paths=tuple(args.include_path),
                 exclude_paths=tuple(args.exclude_path),
@@ -791,8 +915,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             matrix = _load_matrix_file(args.matrix)
             pricing_overrides = _load_pricing_file(args.pricing)
-            if args.timeout < 1 or args.timeout > 86400:
-                raise ValueError("--timeout must be an integer between 1 and 86400.")
+            if args.timeout != "auto" and (
+                isinstance(args.timeout, bool)
+                or not isinstance(args.timeout, int)
+                or args.timeout < 1
+                or args.timeout > 86400
+            ):
+                raise ValueError("--timeout must be an integer between 1 and 86400, or 'auto'.")
             if args.repeats < 1 or args.repeats > 100:
                 raise ValueError("--repeats must be an integer between 1 and 100.")
             if args.concurrency < 1 or args.concurrency > 64:
@@ -914,6 +1043,53 @@ def main(argv: list[str] | None = None) -> int:
         if args.fail_on_error and summary.failed_count >= 1:
             return 1
         if summary.attempted_count > 0 and summary.refined_count == 0:
+            return 1
+        return 0
+
+    if args.subcommand == "slice-tasks":
+        try:
+            ref = args.commit.strip()
+            if not ref or ref.startswith("-") or any(ch.isspace() for ch in ref) or "\x00" in ref:
+                raise ValueError(f"Invalid --commit ref {args.commit!r}.")
+            slice_verify_cmd: tuple[str, ...] | None = None
+            if args.verify_cmd is not None:
+                slice_verify_cmd = tuple(shlex.split(args.verify_cmd))
+            target_tiers = (
+                ("Easy", "Medium")
+                if args.target_difficulty == "auto"
+                else (str(args.target_difficulty),)
+            )
+            scfg = SliceConfig(
+                tool=args.tool,
+                model=args.model,
+                command_template=args.command_template,
+                timeout_seconds=args.timeout,
+                max_attempts=args.max_attempts,
+                max_slices_per_commit=args.max_slices,
+                target_difficulties=target_tiers,
+                verify_cmd=slice_verify_cmd,
+                verify_timeout=args.verify_timeout,
+                dry_run=args.dry_run,
+                overwrite=args.overwrite,
+            )
+            validate_slice_config(scfg, args.repo)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        try:
+            summary = CommitSlicer(args.repo).slice_commit(
+                args.commit,
+                args.output,
+                scfg,
+            )
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(_format_slice_summary(summary, args.repo, args.output, dry_run=args.dry_run))
+        if args.dry_run:
+            return 0
+        if not summary.slices:
             return 1
         return 0
 

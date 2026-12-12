@@ -88,9 +88,11 @@ class TestSandboxAndMiner(unittest.TestCase):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def test_git_task_miner_extracts_commits_with_source_and_tests(self):
+        from swe_ai_bench.miner import MineConfig
+
         tasks_out = self.tmp_dir / "mined_tasks"
         miner = GitTaskMiner(self.repo_dir)
-        mined = miner.mine_tasks(output_dir=tasks_out, max_tasks=5)
+        mined = miner.mine_tasks(output_dir=tasks_out, config=MineConfig(max_tasks=5, min_src_lines=1))
 
         self.assertEqual(len(mined), 1)
         task_spec = mined[0]
@@ -111,8 +113,12 @@ class TestSandboxAndMiner(unittest.TestCase):
         uncommitted = self.repo_dir / "UNCOMMITTED_WORK.txt"
         uncommitted.write_text("do not touch", encoding="utf-8")
 
+        from swe_ai_bench.miner import MineConfig
+
         tasks_out = self.tmp_dir / "mined_tasks"
-        mined = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_out, max_tasks=1)
+        mined = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_out, config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         task = mined[0]
 
         worktree_Location = None
@@ -277,7 +283,7 @@ class TestSandboxAndMiner(unittest.TestCase):
 
         mined = GitTaskMiner(self.repo_dir).mine_tasks(
             output_dir=tasks_out,
-            config=MineConfig(max_tasks=3, strategy="recent"),
+            config=MineConfig(max_tasks=3, min_src_lines=1, strategy="recent"),
         )
         self.assertEqual(len(mined), 3)
 
@@ -285,6 +291,9 @@ class TestSandboxAndMiner(unittest.TestCase):
             "short_id",
             "title",
             "difficulty",
+            "effort_score",
+            "effective_src_lines",
+            "recommended_timeout_seconds",
             "summary",
             "criteria",
             "files",
@@ -296,6 +305,9 @@ class TestSandboxAndMiner(unittest.TestCase):
             "prompt_gaps",
             "prompt_source",
             "prompt_synthesizer",
+            "task_origin",
+            "parent_commit",
+            "slicer_model",
         }
         # Newest commit (TASK-001): >240-char summary truncated to 240 via [:237] + "..."
         m1 = json.loads((tasks_out / mined[0].task_id / "meta.json").read_text(encoding="utf-8"))
@@ -345,8 +357,13 @@ class TestSandboxAndMiner(unittest.TestCase):
         self.assertEqual(body_only_meta["summary"], "First body line second body line")
 
     def test_sandbox_and_miner_ignore_inherited_git_hook_env(self):
+        from swe_ai_bench.miner import MineConfig
+
         with patch.dict(os.environ, {"GIT_DIR": ".git", "GIT_INDEX_FILE": ".git/index"}, clear=False):
-            mined = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=self.tmp_dir / "hook_tasks", max_tasks=1)
+            mined = GitTaskMiner(self.repo_dir).mine_tasks(
+                output_dir=self.tmp_dir / "hook_tasks",
+                config=MineConfig(max_tasks=1, min_src_lines=1),
+            )
             self.assertEqual(len(mined), 1)
             with WorktreeSandbox(self.repo_dir, mined[0].base_commit) as sandbox:
                 self.assertTrue(sandbox.worktree_path.exists())
@@ -534,6 +551,7 @@ class TestSandboxAndMiner(unittest.TestCase):
         # Allowlisted agy auth files
         (fake_home / ".gemini" / "google_accounts.json").write_text('{"active":"a@b.c"}', encoding="utf-8")
         (fake_home / ".gemini" / "jetski-standalone-oauth-token").write_text("secret-token", encoding="utf-8")
+        (fake_home / ".gemini" / "antigravity-unified-session").write_text("", encoding="utf-8")
         (fake_home / ".gemini" / "installation_id").write_text("inst-1", encoding="utf-8")
         (fake_home / ".gemini" / "antigravity-cli" / "installation_id").write_text("cli-inst-1", encoding="utf-8")
         # Symlinked allowlisted file -> MUST be skipped, never dereferenced
@@ -585,6 +603,9 @@ class TestSandboxAndMiner(unittest.TestCase):
                 copied_tok = iso_home / ".gemini" / "jetski-standalone-oauth-token"
                 self.assertEqual(copied_tok.read_text(encoding="utf-8"), "secret-token")
                 self.assertEqual(stat.S_IMODE(copied_tok.stat().st_mode), 0o600)
+                copied_unified = iso_home / ".gemini" / "antigravity-unified-session"
+                self.assertTrue(copied_unified.is_file())
+                self.assertEqual(stat.S_IMODE(copied_unified.stat().st_mode), 0o600)
                 self.assertTrue((iso_home / ".gemini" / "google_accounts.json").is_file())
                 self.assertTrue((iso_home / ".gemini" / "installation_id").is_file())
                 self.assertTrue((iso_home / ".gemini" / "antigravity-cli" / "installation_id").is_file())
