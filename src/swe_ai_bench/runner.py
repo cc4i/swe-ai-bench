@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -47,11 +48,12 @@ from swe_ai_bench.telemetry import (
     detect_verification_env_error,
     parse_agent_telemetry,
     parse_test_runner_details,
+    resolve_model_cache_write_1h_rate,
     resolve_model_pricing,
 )
 
 
-HARNESS_SCHEMA_VERSION = "2026-12-11.a2"
+HARNESS_SCHEMA_VERSION = "2026-12-12.v1.6"
 
 HARNESS_CONSTRAINTS_TEMPLATE = (
     "## Benchmark Execution Constraints\n"
@@ -151,6 +153,7 @@ class BenchmarkOrchestrator:
         run_baseline: bool = True,
         sandbox_isolation: str = "hooks",
         strict_tasks: bool = False,
+        isolate_global_config: bool = False,
     ) -> None:
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= 86400):
             raise ValueError("timeout_seconds must be an integer between 1 and 86400.")
@@ -191,6 +194,7 @@ class BenchmarkOrchestrator:
         self.run_baseline = run_baseline
         self.sandbox_isolation = sandbox_isolation
         self.strict_tasks = strict_tasks
+        self.isolate_global_config = bool(isolate_global_config)
 
         self._baseline_cache: dict[str, dict[str, Any] | None] = {}
         self._baseline_locks: dict[str, threading.Lock] = {}
@@ -226,9 +230,15 @@ class BenchmarkOrchestrator:
                 custom_pricing_catalog=self.pricing_overrides,
             )[:4]
         )
+        cache_write_1h_rate = resolve_model_cache_write_1h_rate(
+            entry.model,
+            pricing_override=entry.pricing,
+            custom_pricing_catalog=self.pricing_overrides,
+        )
         payload = {
             "harness_schema": HARNESS_SCHEMA_VERSION,
             "sandbox_isolation": self.sandbox_isolation,
+            "isolate_global_config": self.isolate_global_config,
             "base_commit": task.base_commit,
             "prompt": build_agent_prompt(task.prompt, effective_timeout),
             "test_patch_sha256": test_patch_sha,
@@ -241,6 +251,7 @@ class BenchmarkOrchestrator:
             "argv": list(entry.argv) if entry.argv is not None else None,
             "env_sha256": env_sha,
             "pricing": pricing_4,
+            "cache_write_1h_rate": cache_write_1h_rate,
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
@@ -253,6 +264,7 @@ class BenchmarkOrchestrator:
         verify_log: str,
         stdout: str,
         stderr: str,
+        transcript_path: str | Path | None = None,
     ) -> str:
         runs_root = (self.output_dir / "runs").resolve()
         runs_root.mkdir(parents=True, exist_ok=True)
@@ -265,6 +277,18 @@ class BenchmarkOrchestrator:
         (art_dir / "verify.log").write_text(verify_log, encoding="utf-8")
         (art_dir / "stdout.log").write_text(stdout, encoding="utf-8")
         (art_dir / "stderr.log").write_text(stderr, encoding="utf-8")
+        dst_tp = art_dir / "transcript.jsonl"
+        wrote_transcript = False
+        if transcript_path is not None:
+            src_tp = Path(transcript_path)
+            if src_tp.is_file() and not os.path.islink(src_tp):
+                if os.path.islink(dst_tp):
+                    dst_tp.unlink()
+                if not dst_tp.exists() or src_tp.resolve() != dst_tp.resolve():
+                    dst_tp.write_bytes(src_tp.read_bytes())
+                wrote_transcript = True
+        if not wrote_transcript and (dst_tp.exists() or os.path.islink(dst_tp)):
+            dst_tp.unlink()
         return f"runs/{safe_run_id}"
 
     def _compute_baseline_for_task(self, task: TaskSpec) -> dict[str, Any] | None:
@@ -434,6 +458,7 @@ class BenchmarkOrchestrator:
             task.base_commit,
             isolation=self.sandbox_isolation,
             exempt_paths=exempt_paths,
+            isolate_global_config=self.isolate_global_config,
         ) as sandbox:
             # 1. Execute agent in contamination-free isolated snapshot sandbox
             exec_res = adapter.execute(
@@ -441,9 +466,12 @@ class BenchmarkOrchestrator:
                 prompt=agent_prompt,
                 model=entry.model,
                 timeout_seconds=effective_timeout,
-                extra_env=sandbox.agent_env(entry.env),
+                extra_env=sandbox.agent_env(entry.env, tool=entry.tool),
                 step_callback=step_callback,
                 concurrent_mode=concurrent_mode,
+                isolate_global_config=self.isolate_global_config,
+                sandbox_isolation=self.sandbox_isolation,
+                mcp_config_path=getattr(sandbox, "empty_mcp_config_path", None),
             )
             # Kill anything the agent left running (background tasks, detached test runs) before measuring
             sandbox.reap_processes()
@@ -566,6 +594,19 @@ class BenchmarkOrchestrator:
                     else:
                         failure_reason = "test_failed"
 
+            # Persist artifacts (including ephemeral brain/session transcript) BEFORE sandbox exit cleans _parent_tmp
+            raw_transcript_path = exec_res.get("transcript_path")
+            artifact_rel = self._persist_run_artifacts(
+                safe_run_id,
+                raw_diff=raw_diff,
+                verify_log=v_out,
+                stdout=exec_res["stdout"],
+                stderr=exec_res["stderr"],
+                transcript_path=raw_transcript_path,
+            )
+            persisted_transcript = self.output_dir / artifact_rel / "transcript.jsonl"
+            effective_transcript = persisted_transcript if persisted_transcript.is_file() else raw_transcript_path
+
             # 6. Compute 4-layer telemetry (use .get() on new keys for _spy_parse mock compatibility)
             parsed_telemetry = parse_agent_telemetry(
                 stdout=exec_res["stdout"],
@@ -574,11 +615,12 @@ class BenchmarkOrchestrator:
                 relevant_files=task.relevant_files,
                 model=entry.model,
                 prompt_text=agent_prompt,
-                transcript_path=exec_res.get("transcript_path"),
+                transcript_path=effective_transcript,
                 worktree_path=sandbox.worktree_path,
                 tool_exit_code=exec_res["tool_exit_code"],
                 pricing_override=entry.pricing,
                 custom_pricing_catalog=self.pricing_overrides,
+                tool=entry.tool,
             )
             hook_denials = int(parsed_telemetry.get("hook_denials", 0))
             if (
@@ -595,13 +637,6 @@ class BenchmarkOrchestrator:
             )
             dep_hallucinations = detect_dependency_hallucinations(
                 diff_text=raw_diff, stdout=exec_res["stdout"]
-            )
-            artifact_rel = self._persist_run_artifacts(
-                safe_run_id,
-                raw_diff=raw_diff,
-                verify_log=v_out,
-                stdout=exec_res["stdout"],
-                stderr=exec_res["stderr"],
             )
 
             prompt_tok = int(parsed_telemetry["prompt_tokens"])
@@ -620,6 +655,7 @@ class BenchmarkOrchestrator:
                     trial_index=trial_index,
                     content_hash=effective_hash,
                     artifact_dir=artifact_rel,
+                    isolate_global_config=self.isolate_global_config,
                 ),
                 correctness=CorrectnessMetrics(
                     pass_at_1=pass_at_1,
@@ -642,6 +678,10 @@ class BenchmarkOrchestrator:
                     file_relevance_precision=parsed_telemetry["file_relevance_precision"],
                     error_self_correction_ratio=parsed_telemetry["error_self_correction_ratio"],
                     hook_denials=hook_denials,
+                    tool_calls_read=int(parsed_telemetry.get("tool_calls_read", 0)),
+                    tool_calls_edit=int(parsed_telemetry.get("tool_calls_edit", 0)),
+                    tool_calls_bash=int(parsed_telemetry.get("tool_calls_bash", 0)),
+                    tool_calls_other=int(parsed_telemetry.get("tool_calls_other", 0)),
                 ),
                 economics=EconomicsMetrics(
                     prompt_tokens=prompt_tok,
@@ -656,6 +696,12 @@ class BenchmarkOrchestrator:
                     cache_hit_rate=float(parsed_telemetry.get("cache_hit_rate", 0.0)),
                     telemetry_source=str(parsed_telemetry.get("telemetry_source", "unknown")),
                     cost_source=str(parsed_telemetry.get("cost_source", "estimated")),
+                    thinking_tokens=int(parsed_telemetry.get("thinking_tokens", 0)),
+                    cache_creation_1h_tokens=int(parsed_telemetry.get("cache_creation_1h_tokens", 0)),
+                    turn1_prompt_tokens=int(parsed_telemetry.get("turn1_prompt_tokens", 0)),
+                    peak_prompt_tokens=int(parsed_telemetry.get("peak_prompt_tokens", 0)),
+                    cache_write_unmeasured=bool(parsed_telemetry.get("cache_write_unmeasured", False)),
+                    estimated_cache_write_tokens=int(parsed_telemetry.get("estimated_cache_write_tokens", 0)),
                 ),
                 hygiene=HygieneMetrics(
                     lines_added=lines_added,
@@ -836,13 +882,14 @@ class BenchmarkOrchestrator:
                     "(neutralized repo controls are restored before verification)",
                     flush=True,
                 )
-            active_user_hooks = detect_active_user_hooks()
-            if active_user_hooks:
-                print(
-                    f"[Warning] Active user-global hooks detected ({', '.join(active_user_hooks)}); "
-                    "these run outside the repo sandbox and may affect agent behavior.",
-                    flush=True,
-                )
+            if not self.isolate_global_config:
+                active_user_hooks = detect_active_user_hooks()
+                if active_user_hooks:
+                    print(
+                        f"[Warning] Active user-global hooks detected ({', '.join(active_user_hooks)}); "
+                        "these run outside the repo sandbox and may affect agent behavior.",
+                        flush=True,
+                    )
             if concurrent_mode:
                 with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
                     futures = [pool.submit(_execute_job, job) for job in pending_jobs]

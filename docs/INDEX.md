@@ -64,3 +64,11 @@ No design spec (`parent: none`).
 | [2026-12-10-representative-task-mining-intent.md](intent/2026-12-10-representative-task-mining-intent.md) | intent | accepted | - |
 | [2026-12-10-representative-task-mining-design.md](specs/2026-12-10-representative-task-mining-design.md) | spec | approved | - |
 | [2026-12-10-representative-task-mining-plan.md](plans/2026-12-10-representative-task-mining-plan.md) | plan | shipped | 8f7c0f1 |
+
+## telemetry-accounting-explicit-model-pricing-and-harness-fairness
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-intent.md](intent/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-intent.md) | intent | accepted | - |
+| [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-design.md](specs/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-design.md) | spec | approved | - |
+| [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-plan.md](plans/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-plan.md) | plan | shipped | dcb7fd3 |

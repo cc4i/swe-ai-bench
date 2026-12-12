@@ -90,7 +90,7 @@ swe-ai-bench report \
 
 ## 4-Layer Telemetry Metrics
 
-Every benchmark run writes a structured JSONL record (`results.jsonl`), persists per-run forensic artifacts (`agent.patch`, `verify.log`, `stdout.log`, `stderr.log` under the run's `artifact_dir`), and atomically generates `report.md`, `report.html`, and `LIVE_STATUS.md`.
+Every benchmark run writes a structured JSONL record (`results.jsonl`), persists per-run forensic artifacts (`agent.patch`, `verify.log`, `stdout.log`, `stderr.log`, and pre-teardown `transcript.jsonl` under the run's `artifact_dir`), and atomically generates `report.md`, `report.html`, and `LIVE_STATUS.md`.
 
 ### Layer 1: Functional Correctness
 
@@ -111,13 +111,16 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`), persists
 | `files_inspected` / `files_edited` | Unique paths in logs/transcript vs. `git diff --name-only <snapshot_base>` | Targeted | Feeds precision |
 | `patch_application_failures` | Failed `replace`/`patch`/`edit`/`diff` calls in agent logs | `↓ 0` | Info |
 | `error_self_correction_ratio` | `min(1.0, errors_resolved / errors_triggered)` (`1.0` if `0` errors) | `↑ 1.00` | Info |
+| `tool_calls_{read,edit,bash,other}` | Canonical tool-call mix extracted from transcripts/streams across `agy`, `claude`, and `codex` | Diagnostic | Info (Tier 2.3) |
 
 ### Layer 3: Context Dynamics & Economics
 
 | Metric | How Measured | Goal | Weight (`A1 / A2`) |
 | :--- | :--- | :---: | :---: |
 | `wall_clock_seconds` / `timed_out` | Wall-clock subprocess duration and `--timeout` flag (default `600s`; POSIX process-group `SIGTERM -> SIGKILL` cleanup; visible `TIMEOUT` badges in reports) | `↓ / false` | **20% / —** |
-| `prompt_tokens` / `uncached_input_tokens` / `cache_read_tokens` / `cache_creation_tokens` / `cache_hit_rate` | Disjoint vs. subset prompt-cache normalization across JSON stdout and transcripts (`prompt_tokens = uncached + cache_read + cache_creation`, `cache_hit_rate = cache_read / prompt_tokens`), exclusive stdout/transcript merge (zero double-counting) | `↓ / ↑ cache%` | **10% / —** (measured only) |
+| `prompt_tokens` / `uncached_input_tokens` / `cache_read_tokens` / `cache_creation_tokens` / `cache_creation_1h_tokens` / `cache_hit_rate` | Disjoint vs. subset prompt-cache normalization across JSON stdout and transcripts (`prompt_tokens = uncached + cache_read + cache_creation`, `5m` vs. `1h` cache-write split, `cache_hit_rate = cache_read / prompt_tokens`), exclusive stdout/transcript merge (zero double-counting) | `↓ / ↑ cache%` | **10% / —** (measured only) |
+| `thinking_tokens` / `turn1_prompt_tokens` / `peak_prompt_tokens` | Arithmetic- and adapter-aware normalization of inclusive vs. disjoint reasoning tokens (tracked inside `completion_tokens`), plus Turn-1 and Peak per-turn prompt context | Diagnostic | Info (Tier 2.2 / 2.3) |
+| `cache_write_unmeasured` / `estimated_cache_write_tokens` | Flags measured non-provider Anthropic runs with `cache_read > 0` and `cache_creation == 0`; passively records lower-bound positive `Δcache_read` bound (opt-in sensitivity via `report --estimate-unmeasured-cache-writes`) | `false` | Provenance warning |
 | `telemetry_source` / `cost_source` | Provenance labels (`native`, `transcript`, `regex`, `estimated`, `missing`, `unknown`; `provider`, `custom_pricing`, `pricing_table`, `estimated`, `missing`) | `native` | Eligibility gating |
 | `estimated_cost_usd` & **CPRT** | Cache-aware `resolve_model_pricing()` (`--pricing`, per-entry `pricing`, provider cost, or `MODEL_PRICING_PER_1M`); `CPRT = total_cost / resolved` | `↓ $` | Lowest-CPRT & Pareto |
 | `token_in_out_ratio` | `prompt_tokens / completion_tokens` | Balanced | Info |
@@ -151,7 +154,7 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`), persists
 - **Measured-Telemetry Eligibility Split**: Configurations with `"estimated"` or `"missing"` telemetry on resolved runs render `N/A (est.)` for Token Efficiency and cannot anchor `min_tok`; configurations with any estimated/missing run append `(est.)` to `CPRT` and all-attempt `Effective Tokens / Pass` and cannot win `Lowest CPRT` or enter the Accuracy-vs-CPRT Pareto frontier.
 - **4-Tier Progressive Disclosure Reports (Zero Schema Changes)**: Both `report.md` and self-contained offline `report.html` regenerate directly from any existing or legacy `results.jsonl` without re-running benchmarks, organized into four progressive tiers:
   1. **Tier 1 — Executive Verdict**: Run scope metadata strip, Dual-Angle Winner summary, compact 8-column Executive Leaderboard (sortable by Angle 1 / Angle 2 in HTML; adds a 9th `pass@k / pass^k` column in Markdown on multi-trial runs), sticky section jump navigation in HTML, inline SVG Accuracy-vs-CPRT Pareto chart (`compute_pareto_frontier()`), and 6-dimension normalized sub-score breakdown.
-  2. **Tier 2 — Four-Pillar Breakdown**: Computed strictly from existing `BenchmarkRunRecord` fields across **2.1 Outcome & Code Quality** (`Pass@1`, aggregate `F2P Pass Rate %`, `Patch Regression Rate %` with broken `P2P` count, source `Diff Churn` + avg `+added / -deleted`, `Lint Clean Rate %` — noting `new_linter_warnings` defaults to `0` when `--lint-cmd` is omitted — and `dependency_hallucination_count`), **2.2 Cost & Token Efficiency** (`CPRT`, avg cost/run, all-attempt `Effective Tokens / Pass`, avg input/output tokens, `token_in_out_ratio`, `Cache Hit %`, avg `uncached_input_tokens`, and `telemetry_source`/`cost_source` provenance), **2.3 Agentic Trajectory & Navigation** (`total_turns`, `files_inspected`/`files_edited`, `file_relevance_precision`, `patch_application_failures`, `error_self_correction_ratio`, aggregated `hook_denials`, and 9-state Failure Mode Breakdown with stacked proportional bars in HTML), and **2.4 Latency & Wall-Clock Speed** (R-7 linear-interpolation `P50` / `P95` wall-clock latency, resolved mean vs. all-runs mean, timeout count & rate %, plus a `P50`/Mean/`P95` spread strip in HTML).
+  2. **Tier 2 — Four-Pillar Breakdown**: Computed from `BenchmarkRunRecord` fields across **2.1 Outcome & Code Quality** (`Pass@1` with `(+K verified on timeout)` diagnostic sub-detail when timed-out runs pass all tests with `0` regressions, aggregate `F2P Pass Rate %`, `Patch Regression Rate %` with broken `P2P` count, source `Diff Churn` + avg `+added / -deleted`, `Lint Clean Rate %` — noting `new_linter_warnings` defaults to `0` when `--lint-cmd` is omitted — and `dependency_hallucination_count`), **2.2 Cost & Token Efficiency** (`CPRT`, avg cost/run, all-attempt `Effective Tokens / Pass`, avg input/output tokens with `(think ...)` split, `token_in_out_ratio`, `Cache Hit %`, avg `uncached_input_tokens`, and `telemetry_source`/`cost_source` provenance with `⚠ CW unmeasured` + lower-bound bound when Anthropic cache writes were folded into `input_tokens`), **2.3 Agentic Trajectory & Navigation** (`total_turns`, `files_inspected`/`files_edited`, `file_relevance_precision`, `patch_application_failures`, `error_self_correction_ratio`, aggregated `hook_denials`, `Context (T1 / Peak)`, `Tool Mix (R/E/B)` rendering `-` on legacy archives, and 9-state Failure Mode Breakdown with stacked proportional bars in HTML), and **2.4 Latency & Wall-Clock Speed** (R-7 linear-interpolation `P50` / `P95` wall-clock latency, resolved mean vs. all-runs mean, timeout count & rate %, plus a `P50`/Mean/`P95` spread strip in HTML).
   3. **Tier 3 — Cross-Axis & Stratified Slices**: Axis 1 (`Model-vs-Model (Same Tool)`), Axis 2 (`Cross-Tool (Same Model)` grouped by `canonical_model`), and Stratified `Pass@1` tables (`By Difficulty`, `By Category`, `By Language`, inferring language from `meta.json` `files` when omitted).
   4. **Tier 4 — Granular Details & Collapsible Appendices**: Full Per-Task Run Matrix (with client-side Configuration and Outcome filters in HTML), followed by collapsible `<details>` appendices in HTML (and bottom Markdown tables) for the Per-Task Latency & Token Footprint chart (HTML), Benchmark Task Catalog, and Metric Formulas & Field Mapping.
 - **Content-Hashed Resume Cache**: Re-running `swe-ai-bench run` against an existing `--output-dir` skips completed `(task_id, config_id, trial_index)` slots whose 16-char `content_hash` (covering the harness schema version, `sandbox_isolation`, the effective agent prompt, `test_patch.diff`, `test_cmd`, `lint_cmd`, `effective_timeout`, pricing rates, and hashed `env`) still matches, while automatically retrying `cli_missing` and `verification_error` entries and superseding invalidated slots without duplicates.
@@ -164,6 +167,7 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`), persists
 
 - **Prompt constraints**: Every agent prompt ends with a `## Benchmark Execution Constraints` block stating the hard wall-clock limit (`--timeout`, default `600` s, strict timeout-as-fail), autonomous benchmark mode (implement changes directly without waiting for human approval or creating/updating workflow docs, branches, commits, or PRs, while still following repository code-architecture and safety rules), targeted tests only (no full suite, repository-wide type checks, or repository-wide linters), foreground commands only, and stopping once targeted tests pass.
 - **Sandbox control isolation (`--sandbox-isolation hooks|full|none`, default `hooks`)**: Target repositories often ship interactive SDLC hooks (`.agents/hooks.json`, `_agents/hooks.json`, `.claude/settings.json` `"hooks"`, `.githooks/`) that block edits without human-approved plans. In default `hooks` mode, `WorktreeSandbox` stashes and neutralizes repo hook configs (and sets `core.hooksPath /dev/null`) before the initial `Base snapshot` commit so `git status` stays clean and `diff_churn_score` has zero noise, while preserving `AGENTS.md` architectural rules. In `full` mode, repo instruction/rule surfaces (`AGENTS.md`, `CLAUDE.md`, `.agents/`, `.claude/`, editor rules) are also stashed during agent execution. In both modes, any path touched by `test_patch.diff`/`ground_truth.diff` is auto-exempt, and all stashed controls (including symlinks) are restored byte-for-byte after diff capture and before verification so repo self-tests see the authentic `base_commit` tree. Startup also emits a read-only warning if active user-global hooks exist outside the repository.
+- **Global environment isolation (`--isolate-global-config`, default `False`)**: Orthogonal to `--sandbox-isolation`. When enabled, `WorktreeSandbox` provisions a `0700` ephemeral global config tree (`isolated_home`, `isolated_brain_dir`, `isolated_codex_home`, and `empty_mcp.json`), copies only `0600` non-symlink allowlisted auth files for `agy` and `codex` (leaving real `~/.gemini`, `~/.claude`, and `~/.codex` untouched), suppresses user-global hook warnings, and passes `--disable-slash-commands` (`agy`/`claude`) plus `--setting-sources` + `--strict-mcp-config --mcp-config <empty_mcp.json>` (`claude`, keeping real `HOME` intact for auth) while persisting `runs/<safe_run_id>/transcript.jsonl` before sandbox exit. Both `isolate_global_config` and `cache_write_1h_rate` are included in `content_hash`.
 - **Process reaping**: Each sandbox carries a random run token in the agent environment. After the agent exits or times out, and again before the sandbox is deleted, the harness kills every process whose working directory is inside the sandbox or whose environment carries the token (a whole process group is signalled only when its leader also matches), so background test runs started by agents cannot outlive the run or interfere with the baseline and verification.
 - **Unique sandbox roots**: Sandboxes are created as `<tmp>/swe_ai_bench_wt_*/swebench_<8 hex>`. Target repositories that derive per-checkout resources from the checkout directory name (for example a per-worktree test database or lock file) therefore get an isolated resource per sandbox. Such repositories may accumulate one test database per sandbox; drop them periodically.
 - **Sandbox-local workspace packages**: Editable installs in the shared `.venv` whose `.pth` paths point inside the target repository are remapped to the sandbox copy (prepended to `PYTHONPATH` for the agent and for baseline/verification), so sandbox code imports workspace packages at `base_commit` instead of the parent checkout's `HEAD`.
@@ -185,29 +189,31 @@ Every benchmark run writes a structured JSONL record (`results.jsonl`), persists
 
 ---
 
-## Built-in Model Pricing (`MODEL_PRICING_PER_1M`) & Custom Overrides
+## Built-in Model Pricing (`MODEL_FULL_PRICING_PER_1M`) & Custom Overrides
 
-`resolve_model_pricing()` resolves `(input, output, cache_read, cache_write)` USD/1M rates in order: per-entry `pricing` override -> `--pricing <JSON>` catalog -> exact `model` / `canonical_model` / longest-prefix match in `MODEL_PRICING_PER_1M` -> `default`. When `cache_read` or `cache_write` is omitted, default multipliers apply (Anthropic `0.10x` read / `1.25x` write; `gpt-4.1*` `0.25x` read / `1.00x` write; Gemini, other `gpt-*`, and fallback `0.10x` read / `1.00x` write).
+`resolve_model_pricing()` resolves `(input, output, cache_read, cache_write)` USD/1M rates in order: per-entry `pricing` override -> `--pricing <JSON>` catalog -> exact `model` / `canonical_model` / longest-prefix match in `MODEL_FULL_PRICING_PER_1M` (`33` explicit 4-rate tuples, with derived `MODEL_PRICING_PER_1M` preserved for backward compatibility) -> `default`. `resolve_model_cache_write_1h_rate()` resolves 1-hour cache-write rates (`2.0x` input in `MODEL_CACHE_WRITE_1H_PRICING_PER_1M` for Anthropic models, or explicit `"cache_write_1h"` in `--pricing`). Partial user `--pricing` overrides omitting cache keys expand using fallback multipliers (Anthropic `0.10x` read / `1.25x` write; `gpt-4.1*` `0.25x` read / `1.00x` write; Gemini, other `gpt-*`, and fallback `0.10x` read / `1.00x` write).
 
-| Model Key | Input ($ / 1M tokens) | Output ($ / 1M tokens) | Alias / Prefix Notes |
-| :--- | :---: | :---: | :--- |
-| `claude-opus-5-5` | `$4.00` | `$20.00` | Also matches `claude-opus-5.5`, `claude-opus`, `opus-5-5`, and `opus-5.5` (e.g. `opus-5.5-high`) |
-| `claude-sonnet-5-5` | `$2.00` | `$10.00` | Also matches `claude-sonnet-5.5`, `claude-sonnet`, `sonnet-5-5`, and `sonnet-5.5` |
-| `claude-haiku-5-5` | `$0.10` | `$0.50` | Also matches `claude-haiku-5.5`, `claude-haiku`, `haiku-5-5`, and `haiku-5.5` |
-| `claude-opus-4-6` | `$5.00` | `$25.00` | Exact version key |
-| `claude-sonnet-4-6` | `$3.00` | `$15.00` | Exact version key |
-| `gemini-4-carbon` | `$4.00` | `$20.00` | Exact version key |
-| `gemini-4-neon` | `$3.00` | `$15.00` | Exact version key |
-| `gemini-4-hydrogen` | `$1.50` | `$7.50` | Exact version key |
-| `gemini-3.8-flash` | `$0.75` | `$3.75` | Family prefix `gemini-flash` also uses `$0.75 / $3.75` |
-| `gemini-3.5-flash-lite` | `$0.30` | `$2.50` | Exact version key |
-| `gemini-3.1-pro` | `$2.00` | `$12.00` | Family prefix `gemini-pro` also uses `$2.00 / $12.00` |
-| `gpt-5.4` | `$2.50` | `$15.00` | Exact version key |
-| `gpt-5.2-pro` | `$21.00` | `$168.00` | Matched before `gpt-5.2` |
-| `gpt-5.2` | `$1.75` | `$14.00` | Matched before `gpt-5` |
-| `gpt-5` | `$1.25` | `$10.00` | Family prefix |
-| `gpt-4.1` | `$2.00` | `$8.00` | Exact version key |
-| `default` | `$2.50` | `$10.00` | Fallback for any unrecognized model slug |
+| Model Key | Input ($ / 1M) | Output ($ / 1M) | Cache Read ($ / 1M) | Cache Write 5m / 1h ($ / 1M) | Alias / Prefix Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `claude-opus-5-5` | `$4.00` | `$20.00` | `$0.20` | `$5.00 / $8.00` | Also matches `claude-opus-5.5`, `claude-opus`, `opus-5-5`, and `opus-5.5` (e.g. `opus-5.5-high`) |
+| `claude-sonnet-5-5` | `$2.00` | `$10.00` | `$0.10` | `$2.50 / $4.00` | Also matches `claude-sonnet-5.5`, `claude-sonnet`, `sonnet-5-5`, and `sonnet-5.5` |
+| `claude-haiku-5-5` | `$0.10` | `$0.50` | `$0.005` | `$0.125 / $0.20` | Also matches `claude-haiku-5.5`, `claude-haiku`, `haiku-5-5`, and `haiku-5.5` |
+| `claude-opus-4-6` | `$5.00` | `$25.00` | `$0.50` | `$6.25 / $10.00` | Exact version key |
+| `claude-sonnet-4-6` | `$3.00` | `$15.00` | `$0.30` | `$3.75 / $6.00` | Exact version key |
+| `gemini-4-carbon` | `$4.00` | `$20.00` | `$0.20` | `$4.00 / $4.00` | Exact version key |
+| `gemini-4-neon` | `$3.00` | `$15.00` | `$0.15` | `$3.00 / $3.00` | Exact version key |
+| `gemini-4-hydrogen` | `$1.50` | `$7.50` | `$0.075` | `$1.50 / $1.50` | Exact version key |
+| `gemini-3.8-flash` | `$0.75` | `$3.75` | `$0.075` | `$0.75 / $0.75` | Family prefix `gemini-flash` also uses `$0.75 / $3.75` |
+| `gemini-3.5-flash-lite` | `$0.30` | `$2.50` | `$0.03` | `$0.30 / $0.30` | Exact version key |
+| `gemini-3.1-pro` | `$2.00` | `$12.00` | `$0.20` | `$2.00 / $2.00` | Family prefix `gemini-pro` also uses `$2.00 / $12.00` |
+| `gpt-5.4` | `$2.50` | `$15.00` | `$0.25` | `$2.50 / $2.50` | Exact version key |
+| `gpt-5.3-codex` | `$1.75` | `$14.00` | `$0.175` | `$1.75 / $1.75` | Matched before `gpt-5` |
+| `gpt-5.2-pro` | `$21.00` | `$168.00` | `$21.00` | `$21.00 / $21.00` | Matched before `gpt-5.2` |
+| `gpt-5.2-codex` | `$1.75` | `$14.00` | `$0.175` | `$1.75 / $1.75` | Matched before `gpt-5.2` |
+| `gpt-5.2` | `$1.75` | `$14.00` | `$0.175` | `$1.75 / $1.75` | Matched before `gpt-5` |
+| `gpt-5` | `$1.25` | `$10.00` | `$0.125` | `$1.25 / $1.25` | Family prefix |
+| `gpt-4.1` | `$2.00` | `$8.00` | `$0.50` | `$2.00 / $2.00` | Exact version key |
+| `default` | `$2.50` | `$10.00` | `$0.25` | `$2.50 / $2.50` | Fallback for any unrecognized model slug |
 
 ---
 
@@ -275,15 +281,15 @@ Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see 
 | `command_template` | `string \| null` | No | Custom CLI template (`shell=False`, mutually exclusive with `argv`), tokenized once via `shlex.split` before single-pass `{model}` / `{prompt}` substitution |
 | `env` | `object` (`string -> string`) | No | Extra environment variables merged into the agent subprocess environment (hashed in `content_hash`, never logged in plaintext) |
 | `timeout_seconds` | `int \| null` | No | Per-entry timeout override (`1..86400`), overriding `--timeout` |
-| `pricing` | `object \| null` | No | Per-entry USD/1M token rates: `{"input": float, "output": float, "cache_read"?: float, "cache_write"?: float}` |
+| `pricing` | `object \| null` | No | Per-entry USD/1M token rates: `{"input": float, "output": float, "cache_read"?: float, "cache_write"?: float, "cache_write_1h"?: float}` |
 
 ### Built-in Adapters & Custom CLIs
 
 | `tool` / Mode | Invoked Command (`shell=False`) | Environment Variables Set |
 | :--- | :--- | :--- |
 | `antigravity` / `agy` | `agy -p <prompt> --model <model> --output-format json --dangerously-skip-permissions` | Inherits env + `entry.env` (auto-scans Antigravity CLI and IDE brain directories unless `ANTIGRAVITY_BRAIN_DIR` is set; concurrent-safe transcript ownership) |
-| `claude-code` / `claude` | `claude -p <prompt> --model <model> --output-format json --dangerously-skip-permissions` | `ANTHROPIC_MODEL=<model>`, `CLAUDE_MODEL=<model>` + `entry.env` |
-| `codex` / `codex-cli` | `codex exec --json --model <model> --sandbox workspace-write -- <prompt>` | Inherits env + `entry.env` |
+| `claude-code` / `claude` | `claude -p <prompt> --model <model> --output-format stream-json --verbose --dangerously-skip-permissions` (plus `--disable-slash-commands`, `--setting-sources`, `--strict-mcp-config --mcp-config <empty_mcp.json>` when `--isolate-global-config`) | `ANTHROPIC_MODEL=<model>`, `CLAUDE_MODEL=<model>` + `entry.env` (`message.id` dedup, `result.modelUsage`, `$CLAUDE_CONFIG_DIR/projects` timeout fallback) |
+| `codex` / `codex-cli` | `codex exec --json --model <model> --sandbox workspace-write -- <prompt>` | Inherits env + `entry.env` (isolated `CODEX_HOME` with `auth.json` + empty `config.toml` when `--isolate-global-config`; cumulative `turn.completed` guard & `$CODEX_HOME/sessions/**/rollout-*.jsonl` timeout fallback) |
 | `argv` / `command_template` | Tokenized template or explicit `argv` with single-pass `{model}` / `{prompt}` substitution | `BENCHMARK_MODEL=<model>`, `BENCHMARK_PROMPT=<prompt>` + `entry.env` |
 
 Example `examples/matrix.example.json`:
@@ -306,8 +312,8 @@ Example `examples/matrix.example.json`:
 | `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`), `--max-commits <N>` (`500`), `--history-mode auto\|commits\|merges`, `--strategy balanced\|recent`, `--prompt-hints dir\|none\|files`, `--include-path`/`--exclude-path`, `--lang`, `--auto-test-cmd`, `--verify`/`--verify-cmd`, `--require-ready`, `--dry-run`, `--overwrite` | Mine representative, deduplicated, noise-filtered tasks offline (`base_commit.txt`, `prompt.md` with merge/PR harvest, expanded polyglot contracts/doc-comments, and `## Expected CLI Flags`, diffs, 14-key `meta.json` with `prompt_quality`/`prompt_gaps`, optional `test_cmd.txt`) with optional `FAIL_TO_PASS` + oracle worktree validation, readiness filtering, and idempotent re-mining |
 | `refine-tasks` | `--tasks-dir <DIR>` (`.evals/tasks`), `--tool <TOOL>` (`antigravity`), `--model <MODEL>` (`gemini-4-neon-high`), `--command-template`/`--argv`, `--only-needs-review`, `--task-id <ID>` (rep), `--timeout <SEC>` (`180`), `--max-retries <N>` (`1`, `0..3`), `--dry-run`, `--fail-on-error` | Opt-in refinement of task prompts into 6-section GitHub-issue specs using existing CLI adapters inside an empty `TemporaryDirectory` with automated Anti-Leakage + Structure + Contract Coverage verification, `prompt.raw.md` preservation, `prompt.rejected.md` diagnostics, and deterministic exit codes (`0`/`1`/`2`) |
 | `init-task` | `--tasks-dir <DIR>`, `--id <TASK_ID>` (req), `--base-commit <SHA>` (`HEAD`) | Scaffold an empty 4-file task directory for manual authoring |
-| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--pricing <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`600`), `--repeats <K>` (`1`), `--concurrency <N>` (`1`), `--sandbox-isolation hooks\|full\|none` (`hooks`), `--strict-tasks` | Validate inputs fail-fast (emitting pre-run `[Warning]` on `needs_review` tasks or exiting `2` under `--strict-tasks`), execute `(Tool x Model x Task x Trial)` matrix in contamination-free `base_commit` sandboxes with repo hook isolation (restored before verify), PGID timeout cleanup, cached baselines, forensic artifacts, content-hashed resume, and fair Pareto reports |
-| `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt) | Regenerate 4-Tier Progressive Disclosure `report.md` and self-contained offline `report.html` from any existing `results.jsonl` (sortable Executive Leaderboard, Four-Pillar metrics with F2P/Patch Regression/Lint Clean rates, all-attempt Effective Tokens/Pass, R-7 `P50`/`P95` latency & spread strips, 9-state failure bars, Wilson 95% CI, `pass@k`/`pass^k`, SVG Pareto chart, cross-axis/stratified slices, filterable Per-Task matrix, and collapsible appendices) |
+| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--pricing <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC>` (`600`), `--repeats <K>` (`1`), `--concurrency <N>` (`1`), `--sandbox-isolation hooks\|full\|none` (`hooks`), `--isolate-global-config`, `--strict-tasks` | Validate inputs fail-fast (emitting pre-run `[Warning]` on `needs_review` tasks or exiting `2` under `--strict-tasks`), execute `(Tool x Model x Task x Trial)` matrix in contamination-free `base_commit` sandboxes with repo hook isolation (restored before verify), optional global config isolation, PGID timeout cleanup, cached baselines, forensic artifacts (including `transcript.jsonl`), content-hashed resume, and fair Pareto reports |
+| `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt), `--rescore`, `--pricing <JSON>`, `--estimate-unmeasured-cache-writes`, `--cache-write-ttl 5m\|1h` (`5m`) | Regenerate 4-Tier Progressive Disclosure `report.md` and self-contained offline `report.html` from `results.jsonl`, or non-destructively `--rescore` saved archive logs (`stdout.log`, `stderr.log`, `transcript.jsonl`) and re-price tokens (with optional `--pricing` or sensitivity `--estimate-unmeasured-cache-writes`) into a distinct `--output-dir` |
 | `monitor` | `--brain-dir <DIR>` (defaults to `$ANTIGRAVITY_BRAIN_DIR`, or auto-scans Antigravity CLI and IDE brain dirs), `--limit <N>` (`5`), `--follow` / `--no-follow`, `--full` | Inspect or live-stream active conversation transcripts (`BENCHMARK_FULL_TRANSCRIPT=1` for full steps) |
 
 ---
@@ -326,3 +332,4 @@ Example `examples/matrix.example.json`:
 | `docs/specs/2026-12-10-benchmark-matrix-hardening-design.md` | Benchmark matrix hardening specification |
 | `docs/specs/2026-12-11-report-progressive-disclosure-and-expanded-metrics-design.md` | 4-Tier progressive disclosure report & expanded metrics specification |
 | `docs/specs/2026-12-11-prompt-quality-synthesis-and-readiness-design.md` | Hybrid 3-layer prompt quality synthesis & readiness specification |
+| `docs/specs/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-design.md` | `v1.6.0` telemetry accounting, explicit 4-rate pricing, global isolation & `--rescore` specification |
