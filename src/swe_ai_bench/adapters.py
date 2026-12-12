@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -228,15 +229,216 @@ def _worktree_needles(worktree_path: Path) -> tuple[str, ...]:
     return tuple(n for n in needles if n)
 
 
+def _is_safe_id(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    cid = val.strip()
+    if not cid or cid in (".", "..") or "/" in cid or "\\" in cid or "\x00" in cid:
+        return False
+    return Path(cid).name == cid
+
+
+def _is_safe_descendant(root: Path, cand: Path) -> bool:
+    """Ensure cand lies strictly inside root with no symlinked components from root downward."""
+    try:
+        if not os.path.lexists(root) or os.path.islink(root) or not root.is_dir():
+            return False
+        root_res = root.resolve()
+        rel = cand.relative_to(root)
+    except (OSError, ValueError):
+        return False
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            return False
+    try:
+        cand.resolve().relative_to(root_res)
+    except (OSError, ValueError):
+        return False
+    return cand.is_file()
+
+
+def _snapshot_jsonl_paths(root_dir: Path, glob_pattern: str) -> set[str]:
+    if not os.path.lexists(root_dir) or os.path.islink(root_dir) or not root_dir.is_dir():
+        return set()
+    found: set[str] = set()
+    try:
+        for cand in root_dir.rglob(glob_pattern):
+            if _is_safe_descendant(root_dir, cand):
+                found.add(str(cand.resolve()))
+    except OSError:
+        pass
+    return found
+
+
+def _claim_unclaimed_transcript(candidates: list[tuple[float, Path]]) -> Path | None:
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    with _CLAIMED_TRANSCRIPTS_LOCK:
+        for _mtime, cand in candidates:
+            try:
+                key = str(cand.resolve())
+            except OSError:
+                continue
+            if key in _CLAIMED_TRANSCRIPTS:
+                continue
+            _CLAIMED_TRANSCRIPTS.add(key)
+            return cand
+    return None
+
+
+def _discover_session_jsonl(
+    root_dir: Path,
+    glob_pattern: str,
+    worktree_path: Path,
+    wall_start: float,
+    pre_existing: set[str],
+    *,
+    id_matcher: Callable[[Path, str], bool] | None = None,
+    dir_matcher: Callable[[Path, tuple[str, ...]], bool] | None = None,
+) -> Path | None:
+    """Discover and claim an adapter session/rollout JSONL file safely."""
+    if not os.path.lexists(root_dir) or os.path.islink(root_dir) or not root_dir.is_dir():
+        return None
+    wt_needles = _worktree_needles(worktree_path)
+    matched: list[tuple[float, Path]] = []
+    try:
+        all_cands = list(root_dir.rglob(glob_pattern))
+    except OSError:
+        return None
+
+    for cand in all_cands:
+        if not _is_safe_descendant(root_dir, cand):
+            continue
+        try:
+            mtime = cand.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < wall_start - 1.0:
+            continue
+        if id_matcher is not None:
+            try:
+                raw_text = cand.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if id_matcher(cand, raw_text):
+                matched.append((mtime, cand))
+            continue
+
+        try:
+            cand_key = str(cand.resolve())
+        except OSError:
+            continue
+        if cand_key in pre_existing:
+            continue
+        try:
+            raw_text = cand.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(needle in raw_text for needle in wt_needles) or (
+            dir_matcher is not None and dir_matcher(cand, wt_needles)
+        ):
+            matched.append((mtime, cand))
+
+    return _claim_unclaimed_transcript(matched)
+
+
+def _resolve_claude_projects_dir(env: dict[str, str]) -> Path:
+    cfg_dir = (env.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if cfg_dir:
+        return Path(cfg_dir).expanduser() / "projects"
+    return Path.home() / ".claude" / "projects"
+
+
+def _resolve_codex_sessions_dir(env: dict[str, str]) -> Path:
+    codex_home = (env.get("CODEX_HOME") or "").strip()
+    if codex_home:
+        return Path(codex_home).expanduser() / "sessions"
+    return Path.home() / ".codex" / "sessions"
+
+
+def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
+    stripped = text.strip()
+    if not stripped:
+        return []
+    objs: list[dict[str, Any]] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            objs.append(parsed)
+    if not objs:
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                objs.append(parsed)
+        except json.JSONDecodeError:
+            pass
+    return objs
+
+
+def _inspect_claude_stdout(stdout_text: str) -> tuple[bool, str | None]:
+    has_usage = False
+    session_id: str | None = None
+    for obj in _iter_json_dicts(stdout_text):
+        sid = obj.get("session_id")
+        if _is_safe_id(sid):
+            session_id = str(sid).strip()
+        if isinstance(obj.get("usage"), dict) and obj["usage"]:
+            has_usage = True
+        if isinstance(obj.get("modelUsage"), dict) and obj["modelUsage"]:
+            has_usage = True
+        msg = obj.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict) and msg["usage"]:
+            has_usage = True
+    return has_usage, session_id
+
+
+def _inspect_codex_stdout(stdout_text: str) -> str | None:
+    thread_id: str | None = None
+    for obj in _iter_json_dicts(stdout_text):
+        tid = obj.get("thread_id")
+        if _is_safe_id(tid):
+            thread_id = str(tid).strip()
+    return thread_id
+
+
 class BaseToolAdapter:
     """Base adapter interface for autonomous CLI agent harnesses."""
 
     uses_antigravity_brain: bool = False
 
     def build_command_and_env(
-        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+        self,
+        prompt: str,
+        model: str,
+        extra_env: dict[str, str] | None = None,
+        *,
+        isolate_global_config: bool = False,
+        sandbox_isolation: str = "hooks",
+        mcp_config_path: Path | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         raise NotImplementedError
+
+    def _snapshot_pre_existing_sessions(self, env: dict[str, str]) -> set[str]:
+        return set()
+
+    def _discover_fallback_transcript(
+        self,
+        worktree_path: Path,
+        env: dict[str, str],
+        stdout_text: str,
+        wall_start: float,
+        pre_existing: set[str],
+    ) -> Path | None:
+        return None
 
     def execute(
         self,
@@ -249,15 +451,34 @@ class BaseToolAdapter:
         brain_dir: Path | None = None,
         step_callback: Any = None,
         concurrent_mode: bool = False,
+        isolate_global_config: bool = False,
+        sandbox_isolation: str = "hooks",
+        mcp_config_path: Path | None = None,
     ) -> dict[str, Any]:
-        cmd, env = self.build_command_and_env(prompt=prompt, model=model, extra_env=extra_env)
+        if isolate_global_config or mcp_config_path is not None:
+            cmd, env = self.build_command_and_env(
+                prompt=prompt,
+                model=model,
+                extra_env=extra_env,
+                isolate_global_config=isolate_global_config,
+                sandbox_isolation=sandbox_isolation,
+                mcp_config_path=mcp_config_path,
+            )
+        else:
+            cmd, env = self.build_command_and_env(prompt=prompt, model=model, extra_env=extra_env)
         start = time.monotonic()
         wall_start = time.time()
+        effective_brain_dir = brain_dir
+        if effective_brain_dir is None:
+            env_brain = (env.get("ANTIGRAVITY_BRAIN_DIR") or "").strip()
+            if env_brain:
+                effective_brain_dir = Path(env_brain).expanduser()
         brain_dirs = (
-            resolve_brain_dirs(brain_dir)
-            if (brain_dir is not None or self.uses_antigravity_brain)
+            resolve_brain_dirs(effective_brain_dir)
+            if (effective_brain_dir is not None or self.uses_antigravity_brain)
             else []
         )
+        pre_sessions = self._snapshot_pre_existing_sessions(env)
         seen_counts: dict[str, int] = {}
         pre_existing_convs: set[str] = set()
         for bdir in brain_dirs:
@@ -438,12 +659,22 @@ class BaseToolAdapter:
                     best_mtime = mtime
                     active_transcript_path = tpath
 
+        stdout_text = "".join(stdout_chunks)
+        if active_transcript_path is None:
+            active_transcript_path = self._discover_fallback_transcript(
+                worktree_path=worktree_path,
+                env=env,
+                stdout_text=stdout_text,
+                wall_start=wall_start,
+                pre_existing=pre_sessions,
+            )
+
         wall_clock = round(time.monotonic() - start, 2)
         return {
             "wall_clock_seconds": wall_clock,
             "timed_out": timed_out,
             "tool_exit_code": -1 if timed_out else (proc.returncode if proc.returncode is not None else 0),
-            "stdout": "".join(stdout_chunks),
+            "stdout": stdout_text,
             "stderr": "".join(stderr_chunks),
             "transcript_path": str(active_transcript_path) if active_transcript_path else None,
         }
@@ -455,7 +686,14 @@ class AntigravityAdapter(BaseToolAdapter):
     uses_antigravity_brain: bool = True
 
     def build_command_and_env(
-        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+        self,
+        prompt: str,
+        model: str,
+        extra_env: dict[str, str] | None = None,
+        *,
+        isolate_global_config: bool = False,
+        sandbox_isolation: str = "hooks",
+        mcp_config_path: Path | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         env = os.environ.copy()
         if extra_env:
@@ -470,6 +708,8 @@ class AntigravityAdapter(BaseToolAdapter):
             "json",
             "--dangerously-skip-permissions",
         ]
+        if isolate_global_config:
+            cmd.append("--disable-slash-commands")
         return cmd, env
 
 
@@ -477,7 +717,14 @@ class ClaudeCodeAdapter(BaseToolAdapter):
     """Headless CLI adapter for Anthropic Claude Code (`claude`)."""
 
     def build_command_and_env(
-        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+        self,
+        prompt: str,
+        model: str,
+        extra_env: dict[str, str] | None = None,
+        *,
+        isolate_global_config: bool = False,
+        sandbox_isolation: str = "hooks",
+        mcp_config_path: Path | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         env = os.environ.copy()
         env["ANTHROPIC_MODEL"] = model
@@ -491,17 +738,73 @@ class ClaudeCodeAdapter(BaseToolAdapter):
             "--model",
             model,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--dangerously-skip-permissions",
         ]
+        if isolate_global_config:
+            if sandbox_isolation == "full":
+                setting_sources = ""
+            elif sandbox_isolation == "hooks":
+                setting_sources = "project"
+            else:
+                setting_sources = "project,local"
+            cmd.extend(
+                [
+                    "--disable-slash-commands",
+                    "--setting-sources",
+                    setting_sources,
+                    "--strict-mcp-config",
+                ]
+            )
+            if mcp_config_path is not None:
+                cmd.extend(["--mcp-config", str(mcp_config_path)])
         return cmd, env
+
+    def _snapshot_pre_existing_sessions(self, env: dict[str, str]) -> set[str]:
+        return _snapshot_jsonl_paths(_resolve_claude_projects_dir(env), "*.jsonl")
+
+    def _discover_fallback_transcript(
+        self,
+        worktree_path: Path,
+        env: dict[str, str],
+        stdout_text: str,
+        wall_start: float,
+        pre_existing: set[str],
+    ) -> Path | None:
+        has_usage, session_id = _inspect_claude_stdout(stdout_text)
+        if has_usage:
+            return None
+        projects_dir = _resolve_claude_projects_dir(env)
+        id_matcher = (lambda cand, _raw: cand.stem == session_id) if session_id else None
+
+        def _encoded_dir_match(cand: Path, needles: tuple[str, ...]) -> bool:
+            parent_name = cand.parent.name
+            return any(n.replace("/", "-").replace("\\", "-") in parent_name for n in needles)
+
+        return _discover_session_jsonl(
+            projects_dir,
+            "*.jsonl",
+            worktree_path,
+            wall_start,
+            pre_existing,
+            id_matcher=id_matcher,
+            dir_matcher=_encoded_dir_match,
+        )
 
 
 class CodexAdapter(BaseToolAdapter):
     """Headless CLI adapter for OpenAI Codex CLI (`codex exec --json`)."""
 
     def build_command_and_env(
-        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+        self,
+        prompt: str,
+        model: str,
+        extra_env: dict[str, str] | None = None,
+        *,
+        isolate_global_config: bool = False,
+        sandbox_isolation: str = "hooks",
+        mcp_config_path: Path | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         env = os.environ.copy()
         if extra_env:
@@ -518,6 +821,40 @@ class CodexAdapter(BaseToolAdapter):
             prompt,
         ]
         return cmd, env
+
+    def _snapshot_pre_existing_sessions(self, env: dict[str, str]) -> set[str]:
+        return _snapshot_jsonl_paths(_resolve_codex_sessions_dir(env), "rollout-*.jsonl")
+
+    def _discover_fallback_transcript(
+        self,
+        worktree_path: Path,
+        env: dict[str, str],
+        stdout_text: str,
+        wall_start: float,
+        pre_existing: set[str],
+    ) -> Path | None:
+        thread_id = _inspect_codex_stdout(stdout_text)
+        sessions_dir = _resolve_codex_sessions_dir(env)
+
+        def _match_thread(cand: Path, raw_text: str) -> bool:
+            assert thread_id is not None
+            if cand.stem == thread_id or cand.stem.endswith(f"-{thread_id}"):
+                return True
+            for obj in _iter_json_dicts(raw_text):
+                if obj.get("type") == "session_meta":
+                    payload = obj.get("payload")
+                    if isinstance(payload, dict) and payload.get("id") == thread_id:
+                        return True
+            return False
+
+        return _discover_session_jsonl(
+            sessions_dir,
+            "rollout-*.jsonl",
+            worktree_path,
+            wall_start,
+            pre_existing,
+            id_matcher=_match_thread if thread_id else None,
+        )
 
 
 class CommandTemplateAdapter(BaseToolAdapter):
@@ -545,7 +882,14 @@ class CommandTemplateAdapter(BaseToolAdapter):
         self._tokens = tokens
 
     def build_command_and_env(
-        self, prompt: str, model: str, extra_env: dict[str, str] | None = None
+        self,
+        prompt: str,
+        model: str,
+        extra_env: dict[str, str] | None = None,
+        *,
+        isolate_global_config: bool = False,
+        sandbox_isolation: str = "hooks",
+        mcp_config_path: Path | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         env = os.environ.copy()
         env["BENCHMARK_MODEL"] = model

@@ -518,6 +518,114 @@ class TestSandboxAndMiner(unittest.TestCase):
             self.assertFalse(untracked_symlink.is_symlink())
             self.assertTrue(untracked_symlink.is_file())
 
+    def test_worktree_sandbox_global_config_isolation_perms_symlinks_and_cleanup(self):
+        import stat
+        from swe_ai_bench.sandbox import SANDBOX_ISOLATION_MODES
+
+        self.assertEqual(SANDBOX_ISOLATION_MODES, ("hooks", "full", "none"))
+
+        fake_home = self.tmp_dir / "fake_home"
+        (fake_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (fake_home / ".gemini" / "config" / "skills").mkdir(parents=True)
+        (fake_home / ".claude").mkdir(parents=True)
+        fake_codex_home = self.tmp_dir / "fake_codex_home"
+        fake_codex_home.mkdir(parents=True)
+
+        # Allowlisted agy auth files
+        (fake_home / ".gemini" / "google_accounts.json").write_text('{"active":"a@b.c"}', encoding="utf-8")
+        (fake_home / ".gemini" / "jetski-standalone-oauth-token").write_text("secret-token", encoding="utf-8")
+        (fake_home / ".gemini" / "installation_id").write_text("inst-1", encoding="utf-8")
+        (fake_home / ".gemini" / "antigravity-cli" / "installation_id").write_text("cli-inst-1", encoding="utf-8")
+        # Symlinked allowlisted file -> MUST be skipped, never dereferenced
+        outside_secret = self.tmp_dir / "outside_state.pbtxt"
+        outside_secret.write_text("DO_NOT_COPY", encoding="utf-8")
+        (fake_home / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt").symlink_to(outside_secret)
+
+        # Non-allowlisted customization files -> MUST NOT be copied
+        gemini_md_name = "".join(("GEMINI", ".md"))
+        (fake_home / ".gemini" / gemini_md_name).write_text("# user rules", encoding="utf-8")
+        (fake_home / ".gemini" / "config" / "skills" / "my.md").write_text("skill", encoding="utf-8")
+        (fake_home / ".gemini" / "mcp_config.json").write_text('{"mcpServers":{"x":{}}}', encoding="utf-8")
+
+        # Codex auth
+        (fake_codex_home / "auth.json").write_text('{"token":"codex-tok"}', encoding="utf-8")
+        (fake_codex_home / "config.toml").write_text('mcp_servers = { evil = {} }\n', encoding="utf-8")
+
+        # Default isolate_global_config=False leaves properties as None
+        with WorktreeSandbox(self.repo_dir, self.c1_sha) as default_sb:
+            self.assertFalse(default_sb.isolate_global_config)
+            self.assertIsNone(default_sb.isolated_home)
+            self.assertIsNone(default_sb.isolated_brain_dir)
+            self.assertIsNone(default_sb.isolated_codex_home)
+            self.assertIsNone(default_sb.empty_mcp_config_path)
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch.dict(
+            os.environ, {"CODEX_HOME": str(fake_codex_home)}, clear=False
+        ):
+            with WorktreeSandbox(self.repo_dir, self.c1_sha, isolate_global_config=True) as iso_sb:
+                self.assertTrue(iso_sb.isolate_global_config)
+                iso_home = iso_sb.isolated_home
+                iso_brain = iso_sb.isolated_brain_dir
+                iso_codex = iso_sb.isolated_codex_home
+                empty_mcp = iso_sb.empty_mcp_config_path
+                assert iso_home is not None and iso_brain is not None
+                assert iso_codex is not None and empty_mcp is not None
+
+                self.assertTrue(iso_home.is_dir())
+                self.assertTrue(iso_brain.is_dir())
+                self.assertTrue(iso_codex.is_dir())
+                self.assertEqual(json.loads(empty_mcp.read_text(encoding="utf-8")), {"mcpServers": {}})
+
+                # Ephemeral isolation root and home are 0o700
+                self.assertEqual(stat.S_IMODE(iso_home.parent.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(iso_home.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(iso_codex.stat().st_mode), 0o700)
+
+                # Allowlisted regular files copied with 0o600
+                copied_tok = iso_home / ".gemini" / "jetski-standalone-oauth-token"
+                self.assertEqual(copied_tok.read_text(encoding="utf-8"), "secret-token")
+                self.assertEqual(stat.S_IMODE(copied_tok.stat().st_mode), 0o600)
+                self.assertTrue((iso_home / ".gemini" / "google_accounts.json").is_file())
+                self.assertTrue((iso_home / ".gemini" / "installation_id").is_file())
+                self.assertTrue((iso_home / ".gemini" / "antigravity-cli" / "installation_id").is_file())
+
+                # Symlinked auth & non-allowlisted customization omitted
+                self.assertFalse((iso_home / ".gemini" / "antigravity-cli" / "jetski_state.pbtxt").exists())
+                self.assertFalse((iso_home / ".gemini" / gemini_md_name).exists())
+                self.assertFalse((iso_home / ".gemini" / "config").exists())
+                self.assertFalse((iso_home / ".gemini" / "mcp_config.json").exists())
+
+                # Codex auth copied 0o600 + minimal empty mcp_servers config.toml
+                codex_auth = iso_codex / "auth.json"
+                self.assertEqual(codex_auth.read_text(encoding="utf-8"), '{"token":"codex-tok"}')
+                self.assertEqual(stat.S_IMODE(codex_auth.stat().st_mode), 0o600)
+                self.assertEqual((iso_codex / "config.toml").read_text(encoding="utf-8"), "mcp_servers = {}\n")
+
+                # Tool-aware agent_env
+                env_agy = iso_sb.agent_env(tool="antigravity")
+                self.assertEqual(env_agy["HOME"], str(iso_home))
+                self.assertEqual(env_agy["XDG_CONFIG_HOME"], str(iso_home / ".config"))
+                self.assertEqual(env_agy["ANTIGRAVITY_BRAIN_DIR"], str(iso_brain))
+
+                env_codex = iso_sb.agent_env(tool="codex")
+                self.assertEqual(env_codex["CODEX_HOME"], str(iso_codex))
+                self.assertNotIn("HOME", env_codex)
+
+                env_claude = iso_sb.agent_env(tool="claude-code")
+                self.assertNotIn("HOME", env_claude)
+                self.assertNotIn("CODEX_HOME", env_claude)
+
+                env_custom = iso_sb.agent_env(tool="custom-agent")
+                self.assertNotIn("HOME", env_custom)
+                self.assertEqual(env_custom["XDG_CONFIG_HOME"], str(iso_home / ".config"))
+                self.assertEqual(env_custom["SWE_AI_BENCH_ISOLATED_HOME"], str(iso_home))
+
+        # Cleaned up on __exit__ and real fake_home unmodified
+        self.assertFalse(iso_home.exists())
+        self.assertFalse(iso_codex.exists())
+        self.assertEqual((fake_home / ".gemini" / gemini_md_name).read_text(encoding="utf-8"), "# user rules")
+        self.assertEqual((fake_codex_home / "config.toml").read_text(encoding="utf-8"), 'mcp_servers = { evil = {} }\n')
+
 
 if __name__ == "__main__":
     unittest.main()
