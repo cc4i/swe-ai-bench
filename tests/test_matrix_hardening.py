@@ -1124,12 +1124,14 @@ class TestGroup4HardenedOrchestratorAndConcurrency(unittest.TestCase):
 
     def test_orchestrator_defaults_validation_baseline_f2p_p2p_and_strict_timeout(self) -> None:
         from unittest.mock import patch
-        from swe_ai_bench.miner import GitTaskMiner
+        from swe_ai_bench.miner import GitTaskMiner, MineConfig
         from swe_ai_bench.models import TaskSpec
         from swe_ai_bench.runner import BenchmarkOrchestrator
 
         tasks_dir = self.tmp_dir / "tasks"
-        tasks = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_dir, max_tasks=1)
+        tasks = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_dir, config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         task = tasks[0]
 
         # Default timeout_seconds is 600; matrix=[] allowed; invalid bounds / duplicate config_id rejected
@@ -1383,12 +1385,14 @@ class TestGroup4HardenedOrchestratorAndConcurrency(unittest.TestCase):
         self.assertTrue(bool(bad_verify_log.strip()))
 
     def test_parallel_concurrency_repeats_aggregate_pytest_q_fallback_and_v_timed_out(self) -> None:
-        from swe_ai_bench.miner import GitTaskMiner
+        from swe_ai_bench.miner import GitTaskMiner, MineConfig
         from swe_ai_bench.report import load_records_from_jsonl
         from swe_ai_bench.runner import BenchmarkOrchestrator
 
         tasks_dir = self.tmp_dir / "par_tasks"
-        tasks = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_dir, max_tasks=1)
+        tasks = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_dir, config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         task1 = tasks[0]
         # Duplicate task with second ID to test 2 tasks x 2 configs x 2 repeats = 8 concurrent runs
         from dataclasses import replace
@@ -1544,6 +1548,11 @@ class TestGroup5CliValidationAndMatrixExample(unittest.TestCase):
             encoding="utf-8",
         )
         tasks_dir = self.tmp_dir / "cli_tasks"
+        from swe_ai_bench.miner import GitTaskMiner, MineConfig
+
+        GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_dir, config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         out_dir = self.tmp_dir / "cli_out"
         out_buf = io.StringIO()
         with patch("sys.stdout", out_buf):
@@ -1751,10 +1760,12 @@ class TestAmendmentA1ValidityFixes(unittest.TestCase):
         return proc
 
     def _mined_task(self):
-        from swe_ai_bench.miner import GitTaskMiner
+        from swe_ai_bench.miner import GitTaskMiner, MineConfig
 
         tasks_dir = self.tmp_dir / "tasks"
-        tasks = GitTaskMiner(self.repo_dir).mine_tasks(output_dir=tasks_dir, max_tasks=1)
+        tasks = GitTaskMiner(self.repo_dir).mine_tasks(
+            output_dir=tasks_dir, config=MineConfig(max_tasks=1, min_src_lines=1)
+        )
         return tasks[0], tasks_dir
 
     def _record(

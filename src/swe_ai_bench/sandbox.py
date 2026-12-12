@@ -58,6 +58,7 @@ _FULL_ISOLATION_DIRS: tuple[str, ...] = (
 _AGY_ALLOWLISTED_AUTH_FILES: tuple[str, ...] = (
     "/".join((".gemini", "google_accounts.json")),
     "/".join((".gemini", "jetski-standalone-oauth-token")),
+    "/".join((".gemini", "antigravity-unified-session")),
     "/".join((".gemini", "installation_id")),
     "/".join((".gemini", "antigravity-cli", "installation_id")),
     "/".join((".gemini", "antigravity-cli", "jetski_state.pbtxt")),
@@ -493,6 +494,154 @@ def _resolve_safe_worktree_target(worktree_root: Path, rel_target: str) -> Path 
     return un_deref
 
 
+class IsolatedGlobalAgentEnv:
+    """Ephemeral global CLI configuration sandbox isolating host skills, rules, hooks, and MCP servers."""
+
+    def __init__(self, parent_dir: Path | None = None) -> None:
+        self._parent_dir = parent_dir
+        self._owns_parent: bool = parent_dir is None
+        self._owned_parent: Path | None = None
+        self._isolated_global_dir: Path | None = None
+        self._isolated_home: Path | None = None
+        self._isolated_brain_dir: Path | None = None
+        self._isolated_codex_home: Path | None = None
+        self._empty_mcp_config_path: Path | None = None
+        self._isolated_keychains_link: Path | None = None
+
+    @property
+    def isolated_home(self) -> Path | None:
+        """Ephemeral isolated HOME directory."""
+        return self._isolated_home
+
+    @property
+    def isolated_brain_dir(self) -> Path | None:
+        """Ephemeral isolated Antigravity brain directory."""
+        return self._isolated_brain_dir
+
+    @property
+    def isolated_codex_home(self) -> Path | None:
+        """Ephemeral isolated CODEX_HOME directory."""
+        return self._isolated_codex_home
+
+    @property
+    def empty_mcp_config_path(self) -> Path | None:
+        """Path to an empty MCP server config JSON."""
+        return self._empty_mcp_config_path
+
+    def __enter__(self) -> IsolatedGlobalAgentEnv:
+        base_dir = self._parent_dir
+        if base_dir is None:
+            self._owned_parent = Path(tempfile.mkdtemp(prefix="swe_iso_global_"))
+            os.chmod(self._owned_parent, 0o700)
+            base_dir = self._owned_parent
+        try:
+            iso_root = base_dir / "isolated_global"
+            _mkdir_0700(iso_root)
+
+            iso_home = iso_root / "home"
+            _mkdir_0700(iso_home)
+            _mkdir_0700(iso_home / ".config")
+            iso_gemini = iso_home / ".gemini"
+            _mkdir_0700(iso_gemini)
+            iso_agy_cli = iso_gemini / "antigravity-cli"
+            _mkdir_0700(iso_agy_cli)
+            iso_brain = iso_agy_cli / "brain"
+            _mkdir_0700(iso_brain)
+
+            iso_codex = iso_root / "codex_home"
+            _mkdir_0700(iso_codex)
+
+            empty_mcp = iso_root / "empty_mcp.json"
+            empty_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+            os.chmod(empty_mcp, 0o600)
+
+            real_home = Path.home()
+            for rel in _AGY_ALLOWLISTED_AUTH_FILES:
+                _copy_allowlisted_regular_file(real_home, rel, iso_home)
+
+            if sys.platform == "darwin":
+                real_keychains = _is_non_symlink_descendant_dir(real_home, ("Library", "Keychains"))
+                if real_keychains is not None:
+                    iso_lib = iso_home / "Library"
+                    _mkdir_0700(iso_lib)
+                    kc_link = iso_lib / "Keychains"
+                    os.symlink(real_keychains, kc_link)
+                    self._isolated_keychains_link = kc_link
+
+            codex_env = os.environ.get("CODEX_HOME", "").strip()
+            src_codex = Path(codex_env).expanduser() if codex_env else (real_home / ".codex")
+            _copy_allowlisted_regular_file(src_codex, "auth.json", iso_codex)
+            codex_cfg = iso_codex / "config.toml"
+            codex_cfg.write_text("mcp_servers = {}\n", encoding="utf-8")
+            os.chmod(codex_cfg, 0o600)
+
+            self._isolated_global_dir = iso_root
+            self._isolated_home = iso_home
+            self._isolated_brain_dir = iso_brain
+            self._isolated_codex_home = iso_codex
+            self._empty_mcp_config_path = empty_mcp
+            return self
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def build_env(self, base_env: dict[str, str] | None = None, *, tool: str = "") -> dict[str, str]:
+        """Build tool-aware isolated environment variables preserving allowlisted auth and host toolchain caches."""
+        env = dict(base_env or {})
+        if self._isolated_home is None:
+            return env
+        tool_norm = tool.lower().strip()
+        if tool_norm in ("antigravity", "agy"):
+            env["HOME"] = str(self._isolated_home)
+            env["XDG_CONFIG_HOME"] = str(self._isolated_home / ".config")
+            if self._isolated_brain_dir is not None:
+                env["ANTIGRAVITY_BRAIN_DIR"] = str(self._isolated_brain_dir)
+            real_home = Path.home()
+            go_cache_parts: tuple[str, ...] = (
+                ("Library", "Caches", "go-build")
+                if sys.platform == "darwin"
+                else (".cache", "go-build")
+            )
+            toolchain_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+                ("GOPATH", ("go",)),
+                ("GOMODCACHE", ("go", "pkg", "mod")),
+                ("GOCACHE", go_cache_parts),
+                ("CARGO_HOME", (".cargo",)),
+                ("RUSTUP_HOME", (".rustup",)),
+            )
+            for env_key, rel_parts in toolchain_specs:
+                if env_key not in env and env_key not in os.environ:
+                    candidate = _is_non_symlink_descendant_dir(real_home, rel_parts)
+                    if candidate is not None:
+                        env[env_key] = str(candidate)
+        elif tool_norm in ("codex", "codex-cli"):
+            if self._isolated_codex_home is not None:
+                env["CODEX_HOME"] = str(self._isolated_codex_home)
+        elif tool_norm in ("claude-code", "claude"):
+            pass
+        else:
+            env["XDG_CONFIG_HOME"] = str(self._isolated_home / ".config")
+            env["SWE_AI_BENCH_ISOLATED_HOME"] = str(self._isolated_home)
+        return env
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._isolated_keychains_link is not None:
+            self._isolated_keychains_link.unlink(missing_ok=True)
+            self._isolated_keychains_link = None
+        if self._owns_parent and self._owned_parent is not None:
+            if self._owned_parent.exists():
+                shutil.rmtree(self._owned_parent, ignore_errors=True)
+            self._owned_parent = None
+        elif self._isolated_global_dir is not None:
+            if self._isolated_global_dir.exists():
+                shutil.rmtree(self._isolated_global_dir, ignore_errors=True)
+        self._isolated_global_dir = None
+        self._isolated_home = None
+        self._isolated_brain_dir = None
+        self._isolated_codex_home = None
+        self._empty_mcp_config_path = None
+
+
 class WorktreeSandbox:
     """Context manager creating a contamination-free single-commit Git snapshot at base_commit."""
 
@@ -528,81 +677,34 @@ class WorktreeSandbox:
         self.isolated_paths: list[str] = []
         self._stashed_controls: dict[str, dict[str, Any]] = {}
         self._stash_counter: int = 0
-        self._isolated_global_dir: Path | None = None
-        self._isolated_home: Path | None = None
-        self._isolated_brain_dir: Path | None = None
-        self._isolated_codex_home: Path | None = None
-        self._empty_mcp_config_path: Path | None = None
-        self._isolated_keychains_link: Path | None = None
+        self._isolated_env: IsolatedGlobalAgentEnv | None = None
 
     @property
     def isolated_home(self) -> Path | None:
         """Ephemeral isolated HOME directory when isolate_global_config is enabled."""
-        return self._isolated_home
+        return self._isolated_env.isolated_home if self._isolated_env is not None else None
 
     @property
     def isolated_brain_dir(self) -> Path | None:
         """Ephemeral isolated Antigravity brain directory when isolate_global_config is enabled."""
-        return self._isolated_brain_dir
+        return self._isolated_env.isolated_brain_dir if self._isolated_env is not None else None
 
     @property
     def isolated_codex_home(self) -> Path | None:
         """Ephemeral isolated CODEX_HOME directory when isolate_global_config is enabled."""
-        return self._isolated_codex_home
+        return self._isolated_env.isolated_codex_home if self._isolated_env is not None else None
 
     @property
     def empty_mcp_config_path(self) -> Path | None:
         """Path to an empty MCP server config JSON when isolate_global_config is enabled."""
-        return self._empty_mcp_config_path
+        return self._isolated_env.empty_mcp_config_path if self._isolated_env is not None else None
 
     def _provision_isolated_global(self) -> None:
         if not self.isolate_global_config or self._parent_tmp is None:
             return
-        iso_root = self._parent_tmp / "isolated_global"
-        _mkdir_0700(iso_root)
-
-        iso_home = iso_root / "home"
-        _mkdir_0700(iso_home)
-        _mkdir_0700(iso_home / ".config")
-        iso_gemini = iso_home / ".gemini"
-        _mkdir_0700(iso_gemini)
-        iso_agy_cli = iso_gemini / "antigravity-cli"
-        _mkdir_0700(iso_agy_cli)
-        iso_brain = iso_agy_cli / "brain"
-        _mkdir_0700(iso_brain)
-
-        iso_codex = iso_root / "codex_home"
-        _mkdir_0700(iso_codex)
-
-        empty_mcp = iso_root / "empty_mcp.json"
-        empty_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
-        os.chmod(empty_mcp, 0o600)
-
-        real_home = Path.home()
-        for rel in _AGY_ALLOWLISTED_AUTH_FILES:
-            _copy_allowlisted_regular_file(real_home, rel, iso_home)
-
-        if sys.platform == "darwin":
-            real_keychains = _is_non_symlink_descendant_dir(real_home, ("Library", "Keychains"))
-            if real_keychains is not None:
-                iso_lib = iso_home / "Library"
-                _mkdir_0700(iso_lib)
-                kc_link = iso_lib / "Keychains"
-                os.symlink(real_keychains, kc_link)
-                self._isolated_keychains_link = kc_link
-
-        codex_env = os.environ.get("CODEX_HOME", "").strip()
-        src_codex = Path(codex_env).expanduser() if codex_env else (real_home / ".codex")
-        _copy_allowlisted_regular_file(src_codex, "auth.json", iso_codex)
-        codex_cfg = iso_codex / "config.toml"
-        codex_cfg.write_text("mcp_servers = {}\n", encoding="utf-8")
-        os.chmod(codex_cfg, 0o600)
-
-        self._isolated_global_dir = iso_root
-        self._isolated_home = iso_home
-        self._isolated_brain_dir = iso_brain
-        self._isolated_codex_home = iso_codex
-        self._empty_mcp_config_path = empty_mcp
+        iso_env = IsolatedGlobalAgentEnv(parent_dir=self._parent_tmp)
+        iso_env.__enter__()
+        self._isolated_env = iso_env
 
     def _backup_control_entry(self, rel_path: str, path_obj: Path) -> bool:
         """Back up a file or symlink outside worktree_path without dereferencing symlinks."""
@@ -812,39 +914,8 @@ class WorktreeSandbox:
         if editable:
             existing = env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
             env["PYTHONPATH"] = os.pathsep.join(editable + ([existing] if existing else []))
-        if self.isolate_global_config and self._isolated_home is not None:
-            tool_norm = tool.lower().strip()
-            if tool_norm in ("antigravity", "agy"):
-                env["HOME"] = str(self._isolated_home)
-                env["XDG_CONFIG_HOME"] = str(self._isolated_home / ".config")
-                if self._isolated_brain_dir is not None:
-                    env["ANTIGRAVITY_BRAIN_DIR"] = str(self._isolated_brain_dir)
-                real_home = Path.home()
-                go_cache_parts: tuple[str, ...] = (
-                    ("Library", "Caches", "go-build")
-                    if sys.platform == "darwin"
-                    else (".cache", "go-build")
-                )
-                toolchain_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
-                    ("GOPATH", ("go",)),
-                    ("GOMODCACHE", ("go", "pkg", "mod")),
-                    ("GOCACHE", go_cache_parts),
-                    ("CARGO_HOME", (".cargo",)),
-                    ("RUSTUP_HOME", (".rustup",)),
-                )
-                for env_key, rel_parts in toolchain_specs:
-                    if env_key not in env and env_key not in os.environ:
-                        candidate = _is_non_symlink_descendant_dir(real_home, rel_parts)
-                        if candidate is not None:
-                            env[env_key] = str(candidate)
-            elif tool_norm in ("codex", "codex-cli"):
-                if self._isolated_codex_home is not None:
-                    env["CODEX_HOME"] = str(self._isolated_codex_home)
-            elif tool_norm in ("claude-code", "claude"):
-                pass
-            else:
-                env["XDG_CONFIG_HOME"] = str(self._isolated_home / ".config")
-                env["SWE_AI_BENCH_ISOLATED_HOME"] = str(self._isolated_home)
+        if self.isolate_global_config and self._isolated_env is not None:
+            env = self._isolated_env.build_env(env, tool=tool)
         return env
 
     def reap_processes(self) -> list[int]:
@@ -995,9 +1066,9 @@ class WorktreeSandbox:
             self._provision_isolated_global()
             return self
         except Exception:
-            if self._isolated_keychains_link is not None:
-                self._isolated_keychains_link.unlink(missing_ok=True)
-                self._isolated_keychains_link = None
+            if self._isolated_env is not None:
+                self._isolated_env.__exit__(None, None, None)
+                self._isolated_env = None
             if self._parent_tmp is not None and self._parent_tmp.exists():
                 shutil.rmtree(self._parent_tmp, ignore_errors=True)
             raise
@@ -1148,9 +1219,9 @@ class WorktreeSandbox:
         self.reap_processes()
         self._restore_parent_venv_editable_pths()
         if self._parent_tmp is not None:
-            if self._isolated_keychains_link is not None:
-                self._isolated_keychains_link.unlink(missing_ok=True)
-                self._isolated_keychains_link = None
+            if self._isolated_env is not None:
+                self._isolated_env.__exit__(exc_type, exc_val, exc_tb)
+                self._isolated_env = None
             wt_venv = self.worktree_path / ".venv"
             if wt_venv.is_symlink():
                 wt_venv.unlink(missing_ok=True)

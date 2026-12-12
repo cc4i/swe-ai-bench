@@ -14,6 +14,7 @@ from typing import Any
 
 from swe_ai_bench.adapters import create_adapter
 from swe_ai_bench.miner import (
+    DIFFICULTY_TIMEOUT_SECONDS,
     _is_test_path,
     assess_suite_readiness,
     classify_changed_path,
@@ -145,7 +146,7 @@ class BenchmarkOrchestrator:
         output_dir: Path,
         test_cmd: list[str] | None = None,
         lint_cmd: list[str] | None = None,
-        timeout_seconds: int = 600,
+        timeout_seconds: int | str = 600,
         tasks_dir: Path | None = None,
         repeats: int = 1,
         concurrency: int = 1,
@@ -155,8 +156,18 @@ class BenchmarkOrchestrator:
         strict_tasks: bool = False,
         isolate_global_config: bool = False,
     ) -> None:
-        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= 86400):
-            raise ValueError("timeout_seconds must be an integer between 1 and 86400.")
+        if timeout_seconds == "auto":
+            self.timeout_auto = True
+            resolved_default_timeout = 600
+        elif (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, int)
+            or not (1 <= timeout_seconds <= 86400)
+        ):
+            raise ValueError("timeout_seconds must be an integer between 1 and 86400, or 'auto'.")
+        else:
+            self.timeout_auto = False
+            resolved_default_timeout = timeout_seconds
         if isinstance(repeats, bool) or not isinstance(repeats, int) or not (1 <= repeats <= 100):
             raise ValueError("repeats must be an integer between 1 and 100.")
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not (1 <= concurrency <= 64):
@@ -186,7 +197,7 @@ class BenchmarkOrchestrator:
         self.output_dir = output_dir.resolve()
         self.test_cmd = test_cmd or ["python3", "-m", "unittest", "discover", "tests", "-v"]
         self.lint_cmd = lint_cmd
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = resolved_default_timeout
         self.tasks_dir = tasks_dir
         self.repeats = repeats
         self.concurrency = concurrency
@@ -200,6 +211,22 @@ class BenchmarkOrchestrator:
         self._baseline_locks: dict[str, threading.Lock] = {}
         self._baseline_meta_lock = threading.Lock()
         self._io_lock = threading.Lock()
+
+    def _resolve_task_auto_timeout(self, task: TaskSpec) -> int:
+        if not self.timeout_auto:
+            return self.timeout_seconds
+        if (
+            task.recommended_timeout_seconds is not None
+            and not isinstance(task.recommended_timeout_seconds, bool)
+            and 1 <= task.recommended_timeout_seconds <= 86400
+        ):
+            return task.recommended_timeout_seconds
+        return DIFFICULTY_TIMEOUT_SECONDS.get(task.difficulty, self.timeout_seconds)
+
+    def _resolve_effective_timeout(self, task: TaskSpec, entry: MatrixEntry) -> int:
+        if entry.timeout_seconds is not None:
+            return entry.timeout_seconds
+        return self._resolve_task_auto_timeout(task)
 
     def _run_command_with_timeout(
         self,
@@ -216,7 +243,7 @@ class BenchmarkOrchestrator:
 
     def _compute_run_content_hash(self, task: TaskSpec, entry: MatrixEntry) -> str:
         effective_test_cmd = task.test_cmd or self.test_cmd
-        effective_timeout = entry.timeout_seconds or self.timeout_seconds
+        effective_timeout = self._resolve_effective_timeout(task, entry)
         test_patch_sha = ""
         if task.test_patch_path is not None and task.test_patch_path.is_file():
             test_patch_sha = hashlib.sha256(task.test_patch_path.read_bytes()).hexdigest()
@@ -298,7 +325,9 @@ class BenchmarkOrchestrator:
                 if not sandbox.apply_patch(task.test_patch_path):
                     return None
                 b_code, b_out, b_timed_out = self._run_command_with_timeout(
-                    sandbox.worktree_path, effective_test_cmd
+                    sandbox.worktree_path,
+                    effective_test_cmd,
+                    timeout_seconds=self._resolve_task_auto_timeout(task),
                 )
                 if b_timed_out:
                     return None
@@ -433,7 +462,7 @@ class BenchmarkOrchestrator:
         concurrent_mode: bool = False,
     ) -> BenchmarkRunRecord:
         adapter = create_adapter(entry)
-        effective_timeout = entry.timeout_seconds or self.timeout_seconds
+        effective_timeout = self._resolve_effective_timeout(task, entry)
         agent_prompt = build_agent_prompt(task.prompt, effective_timeout)
         effective_hash = content_hash or self._compute_run_content_hash(task, entry)
         if self.repeats == 1 and trial_index == 1:
@@ -787,7 +816,7 @@ class BenchmarkOrchestrator:
         def _execute_job(job: tuple[int, TaskSpec, MatrixEntry, int, str]) -> BenchmarkRunRecord:
             idx, task, entry, trial, chash = job
             slot = (task.task_id, entry.config_id, trial)
-            eff_timeout = entry.timeout_seconds or self.timeout_seconds
+            eff_timeout = self._resolve_effective_timeout(task, entry)
             trial_suffix = f" | trial={trial}/{self.repeats}" if self.repeats > 1 else ""
             start_banner = (
                 f"[{idx}/{total_runs}] Starting: task={task.task_id} | tool={entry.tool} | "

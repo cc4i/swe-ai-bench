@@ -1,10 +1,53 @@
 [
   {
+    "id": "agy-opus-5.5-high",
+    "label": "Opus 5.5 High (agy)",
     "tool": "antigravity",
-    "model": "opus-5.5-high"
+    "model": "opus-5.5-high",
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}\n\n## Tool & Turn Efficiency\n- Batch independent read-only inspections: issue all needed `read_file` calls in parallel in a single turn, or combine related `grep` + `sed` inspections into one `run_command` (use `grep -rnE`, not `rg`).\n- Read generous slices (`300-600` lines per `read_file` call) instead of ~100-line chunks; never re-read line ranges already shown in context.\n- Cap discovery before first edit: locate the direct call path in <= 5 turns, then edit target files immediately; skip peripheral packages unless a compile or test failure points there.\n- Do not create new test files or add new test functions unless the task prompt explicitly requires them; hidden verification tests are applied after you exit.\n- Stop immediately once existing targeted tests pass.",
+      "--model",
+      "{model}",
+      "--output-format",
+      "json",
+      "--dangerously-skip-permissions",
+      "--disable-slash-commands"
+    ]
   },
   {
+    "id": "agy-gemini-4-neon-high",
+    "label": "Gemini 4 Neon High (agy)",
     "tool": "antigravity",
-    "model": "gemini-4-neon-high"
+    "model": "gemini-4-neon-high",
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}\n\n## Tool & Turn Efficiency\n- Batch independent read-only inspections: issue all needed `read_file` calls in parallel in a single turn, or combine related `grep` + `sed` inspections into one `run_command` (use `grep -rnE`, not `rg`).\n- Read generous slices (`300-600` lines per `read_file` call) instead of ~100-line chunks; never re-read line ranges already shown in context.\n- Cap discovery before first edit: locate the direct call path in <= 5 turns, then edit target files immediately; skip peripheral packages unless a compile or test failure points there.\n- Do not create new test files or add new test functions unless the task prompt explicitly requires them; hidden verification tests are applied after you exit.\n- Stop immediately once existing targeted tests pass.",
+      "--model",
+      "{model}",
+      "--output-format",
+      "json",
+      "--dangerously-skip-permissions",
+      "--disable-slash-commands"
+    ]
+  },
+  {
+    "id": "agy-gemini-4-neon-medium",
+    "label": "Gemini 4 Neon Medium (agy)",
+    "tool": "antigravity",
+    "model": "gemini-4-neon-medium",
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}\n\n## Tool & Turn Efficiency\n- Batch independent read-only inspections: issue all needed `read_file` calls in parallel in a single turn, or combine related `grep` + `sed` inspections into one `run_command` (use `grep -rnE`, not `rg`).\n- Read generous slices (`300-600` lines per `read_file` call) instead of ~100-line chunks; never re-read line ranges already shown in context.\n- Cap discovery before first edit: locate the direct call path in <= 5 turns, then edit target files immediately; skip peripheral packages unless a compile or test failure points there.\n- Do not create new test files or add new test functions unless the task prompt explicitly requires them; hidden verification tests are applied after you exit.\n- Stop immediately once existing targeted tests pass.",
+      "--model",
+      "{model}",
+      "--output-format",
+      "json",
+      "--dangerously-skip-permissions",
+      "--disable-slash-commands"
+    ]
   }
 ]

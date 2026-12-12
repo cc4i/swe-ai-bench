@@ -140,7 +140,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         )
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "a1_hints",
-            config=MineConfig(max_tasks=5, strategy="recent", rev_range=f"{sha}^..{sha}"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent", rev_range=f"{sha}^..{sha}"),
         )
         self.assertEqual(len(summary.selected_tasks), 1)
         prompt = summary.selected_tasks[0].prompt
@@ -174,7 +174,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         )
         s_full = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "a1_hints_full",
-            config=MineConfig(max_tasks=5, strategy="recent", rev_range=f"{sha_full}^..{sha_full}"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent", rev_range=f"{sha_full}^..{sha_full}"),
         )
         self.assertEqual(len(s_full.selected_tasks), 1)
         self.assertNotIn("## Expected Interface", s_full.selected_tasks[0].prompt)
@@ -471,7 +471,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         miner = GitTaskMiner(self.repo_dir)
         summary = miner.mine_tasks_with_summary(
             output_dir=out_dir,
-            config=MineConfig(max_tasks=10, max_src_lines=20, strategy="recent"),
+            config=MineConfig(max_tasks=10, min_src_lines=1, max_src_lines=20, strategy="recent"),
         )
         self.assertEqual(len(summary.selected_tasks), 1)
         self.assertEqual(summary.selected_summaries[0].commit_sha, valid_sha)
@@ -497,6 +497,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
             output_dir=out_manifest,
             config=MineConfig(
                 max_tasks=10,
+                min_src_lines=1,
                 max_src_lines=20,
                 allow_manifest_changes=True,
                 strategy="recent",
@@ -538,7 +539,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
 
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "sub_out",
-            config=MineConfig(max_tasks=5, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent"),
         )
         self.assertEqual(len(summary.selected_tasks), 0)
         self.assertEqual(summary.rejection_counts["binary_or_empty_diff"], 1)
@@ -580,7 +581,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         out_dir = self.tmp_dir / "rename_unicode_out"
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_dir,
-            config=MineConfig(max_tasks=5, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent"),
         )
         self.assertEqual(len(summary.selected_tasks), 2)
         by_sha = {
@@ -671,7 +672,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         # Default --prompt-hints dir
         s_dir = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "hints_dir",
-            config=MineConfig(max_tasks=5, strategy="recent", prompt_hints="dir"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent", prompt_hints="dir"),
         )
         by_sha = {m.commit_sha: (t, m) for t, m in zip(s_dir.selected_tasks, s_dir.selected_summaries)}
 
@@ -704,7 +705,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         # --prompt-hints none
         s_none = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "hints_none",
-            config=MineConfig(max_tasks=5, strategy="recent", prompt_hints="none"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent", prompt_hints="none"),
         )
         for t in s_none.selected_tasks:
             self.assertNotIn("## Affected Scope", t.prompt)
@@ -713,7 +714,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         # --prompt-hints files
         s_files = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=self.tmp_dir / "hints_files",
-            config=MineConfig(max_tasks=5, strategy="recent", prompt_hints="files"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent", prompt_hints="files"),
         )
         by_sha_f = {m.commit_sha: t for t, m in zip(s_files.selected_tasks, s_files.selected_summaries)}
         self.assertIn("## Affected Modules\n- `src/billing/service.py`", by_sha_f[rich_sha].prompt)
@@ -733,8 +734,8 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
             "Fix percentage discount bug",
             timestamp=1700001500,
         )
-        # Medium feature: 2 files, ~35 lines
-        med_body = "\n".join(f"def helper_{i}(x: int) -> int:\n    return x + {i}" for i in range(8)) + "\n"
+        # Medium feature: 2 files, 50 lines (>45 effective -> Medium)
+        med_body = "\n".join(f"def helper_{i}(x: int) -> int:\n    return x + {i}" for i in range(24)) + "\n"
         med_sha = _commit_files(
             self.repo_dir,
             {
@@ -745,7 +746,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
             "feat(billing): add tax and rate helpers",
             timestamp=1700001600,
         )
-        # Hard refactor: 4 files across 2 dirs
+        # Hard refactor: 5 files across 2 dirs
         hard_sha = _commit_files(
             self.repo_dir,
             {
@@ -753,6 +754,7 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
                 "src/billing/b.py": "B = 2\n",
                 "src/reports/c.py": "C = 3\n",
                 "src/reports/d.py": "D = 4\n",
+                "src/reports/e.py": "E = 5\n",
                 "tests/test_refactor.py": "def test_refactor():\n    assert True\n",
             },
             "refactor: reorganize billing and report modules",
@@ -762,14 +764,14 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
         out_dir = self.tmp_dir / "grading_out"
         summary = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             output_dir=out_dir,
-            config=MineConfig(max_tasks=5, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent"),
         )
         by_sha = {m.commit_sha: m for m in summary.selected_summaries}
         self.assertEqual((by_sha[easy_sha].category, by_sha[easy_sha].difficulty), ("bugfix", "Easy"))
         self.assertEqual((by_sha[med_sha].category, by_sha[med_sha].difficulty), ("feature", "Medium"))
         self.assertEqual((by_sha[hard_sha].category, by_sha[hard_sha].difficulty), ("refactor", "Hard"))
 
-        # Check meta.json exact 14-key v1.5.0 schema on disk
+        # Check meta.json exact 20-key v1.7.0 schema on disk
         for m in summary.selected_summaries:
             raw = json.loads((out_dir / m.task_id / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(
@@ -778,6 +780,9 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
                     "short_id",
                     "title",
                     "difficulty",
+                    "effort_score",
+                    "effective_src_lines",
+                    "recommended_timeout_seconds",
                     "summary",
                     "criteria",
                     "files",
@@ -789,6 +794,9 @@ class TestPhase1RepresentativeMiner(unittest.TestCase):
                     "prompt_gaps",
                     "prompt_source",
                     "prompt_synthesizer",
+                    "task_origin",
+                    "parent_commit",
+                    "slicer_model",
                 },
             )
             self.assertEqual(raw["commit_sha"], m.commit_sha)
@@ -881,14 +889,14 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # history_mode="commits" misses the split PR merge commit
         s_commits = miner.mine_tasks_with_summary(
             self.tmp_dir / "out_commits",
-            config=MineConfig(max_tasks=5, history_mode="commits", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, history_mode="commits", strategy="recent"),
         )
         self.assertEqual([m.commit_sha for m in s_commits.selected_summaries], [c_new, c_old])
 
         # history_mode="merges" captures the PR merge commit with base_commit = merge^1
         s_merges = miner.mine_tasks_with_summary(
             self.tmp_dir / "out_merges",
-            config=MineConfig(max_tasks=5, history_mode="merges", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, history_mode="merges", strategy="recent"),
         )
         self.assertEqual(len(s_merges.selected_tasks), 1)
         self.assertEqual(s_merges.selected_summaries[0].commit_sha, merge_sha)
@@ -897,21 +905,21 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # history_mode="auto" combines commits + merges sorted by %ct when commits < max_tasks
         s_auto = miner.mine_tasks_with_summary(
             self.tmp_dir / "out_auto",
-            config=MineConfig(max_tasks=5, history_mode="auto", strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, history_mode="auto", strategy="recent"),
         )
         self.assertEqual([m.commit_sha for m in s_auto.selected_summaries], [c_new, c_old, merge_sha])
 
         # Positive rev_range test: only commits after c_old (should return only c_new)
         s_rev = miner.mine_tasks_with_summary(
             self.tmp_dir / "out_rev",
-            config=MineConfig(max_tasks=5, rev_range=f"{c_old}..HEAD", history_mode="commits"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, rev_range=f"{c_old}..HEAD", history_mode="commits"),
         )
         self.assertEqual([m.commit_sha for m in s_rev.selected_summaries], [c_new])
 
         # Positive max_commits=1 test: scans only HEAD (c_new)
         s_mc = miner.mine_tasks_with_summary(
             self.tmp_dir / "out_mc",
-            config=MineConfig(max_tasks=5, max_commits=1, history_mode="commits"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, max_commits=1, history_mode="commits"),
         )
         self.assertEqual(s_mc.scanned_commits, 1)
         self.assertEqual([m.commit_sha for m in s_mc.selected_summaries], [c_new])
@@ -921,6 +929,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             self.tmp_dir / "out_dates",
             config=MineConfig(
                 max_tasks=5,
+                min_src_lines=1,
                 since="1700001500 +0000",
                 until="1700005000 +0000",
                 history_mode="commits",
@@ -988,7 +997,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # Balanced max_tasks=3 MUST pick 1 bugfix (auth) + 1 feature (billing) + 1 refactor (cli)
         s_bal = miner.mine_tasks_with_summary(
             self.tmp_dir / "bal_3",
-            config=MineConfig(max_tasks=3, strategy="balanced", history_mode="commits"),
+            config=MineConfig(max_tasks=3, min_src_lines=1, strategy="balanced", history_mode="commits"),
         )
         cats = {m.category for m in s_bal.selected_summaries}
         self.assertEqual(cats, {"bugfix", "feature", "refactor"})
@@ -999,14 +1008,21 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # Pass 2 fill: asking for 6 tasks fills remaining slots from overlapping auth bugfixes cleanly
         s_fill = miner.mine_tasks_with_summary(
             self.tmp_dir / "bal_6",
-            config=MineConfig(max_tasks=6, strategy="balanced", history_mode="commits"),
+            config=MineConfig(
+                max_tasks=6,
+                min_src_lines=1,
+                strategy="balanced",
+                history_mode="commits",
+                difficulty_mix=None,
+                slice_on_shortfall=False,
+            ),
         )
         self.assertEqual(len(s_fill.selected_tasks), 6)
 
         # strategy="recent" returns strictly the 3 newest auth bugfixes in reverse timestamp order
         s_rec = miner.mine_tasks_with_summary(
             self.tmp_dir / "rec_3",
-            config=MineConfig(max_tasks=3, strategy="recent", history_mode="commits"),
+            config=MineConfig(max_tasks=3, min_src_lines=1, strategy="recent", history_mode="commits"),
         )
         self.assertEqual([m.commit_sha for m in s_rec.selected_summaries], list(reversed(auth_shas[-3:])))
 
@@ -1110,7 +1126,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # Default rejects mixed_sha under mixed_stacks, while TS+JS commit is accepted
         s_all = miner.mine_tasks_with_summary(
             self.tmp_dir / "mono_all",
-            config=MineConfig(max_tasks=10, strategy="recent", auto_test_cmd=True, history_mode="commits"),
+            config=MineConfig(max_tasks=10, min_src_lines=1, strategy="recent", auto_test_cmd=True, history_mode="commits"),
         )
         self.assertEqual(s_all.rejection_counts["mixed_stacks"], 1)
         by_sha = {m.commit_sha: t for t, m in zip(s_all.selected_tasks, s_all.selected_summaries)}
@@ -1142,6 +1158,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             self.tmp_dir / "mono_be",
             config=MineConfig(
                 max_tasks=10,
+                min_src_lines=1,
                 include_paths=("backend/**",),
                 exclude_paths=("backend/tests/fixtures/**",),
                 languages=("python",),
@@ -1157,7 +1174,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # allow_mixed_stacks=True admits mixed_sha
         s_mix = miner.mine_tasks_with_summary(
             self.tmp_dir / "mono_mix",
-            config=MineConfig(max_tasks=10, allow_mixed_stacks=True, strategy="recent", history_mode="commits"),
+            config=MineConfig(max_tasks=10, min_src_lines=1, allow_mixed_stacks=True, strategy="recent", history_mode="commits"),
         )
         self.assertIn(mixed_sha, [m.commit_sha for m in s_mix.selected_summaries])
 
@@ -1230,6 +1247,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             out_dir,
             config=MineConfig(
                 max_tasks=5,
+                min_src_lines=1,
                 verify=False,
                 verify_cmd=("python3", "-m", "unittest", "tests/test_core.py"),
                 verify_timeout=1,
@@ -1269,6 +1287,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             self.tmp_dir / "unsup_out",
             config=MineConfig(
                 max_tasks=5,
+                min_src_lines=1,
                 verify=True,
                 verify_timeout=2,
                 languages=("ruby",),
@@ -1286,6 +1305,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
                 self.tmp_dir / "pf1_out",
                 config=MineConfig(
                     max_tasks=1,
+                    min_src_lines=1,
                     rev_range=f"{self.base_sha}..{valid_sha}",
                     verify_cmd=("python3", "-m", "unittest", "tests/test_core.py"),
                     history_mode="commits",
@@ -1307,6 +1327,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
                 self.tmp_dir / "pf2_out",
                 config=MineConfig(
                     max_tasks=1,
+                    min_src_lines=1,
                     rev_range=f"{self.base_sha}..{valid_sha}",
                     verify_cmd=("python3", "-m", "unittest", "tests/test_core.py"),
                     history_mode="commits",
@@ -1339,7 +1360,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         dry_dir = self.tmp_dir / "never_created"
         s_dry = miner.mine_tasks_with_summary(
             dry_dir,
-            config=MineConfig(max_tasks=5, dry_run=True, overwrite=True, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, dry_run=True, overwrite=True, strategy="recent"),
         )
         self.assertFalse(dry_dir.exists())
         self.assertEqual(len(s_dry.selected_tasks), 2)
@@ -1361,7 +1382,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # Re-mine without overwrite: sha1 skipped via dir suffix, sha2 gets TASK-003-<sha2>
         s_inc = miner.mine_tasks_with_summary(
             out_dir,
-            config=MineConfig(max_tasks=5, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, strategy="recent"),
         )
         self.assertEqual(s_inc.rejection_counts["already_mined"], 1)
         self.assertEqual([t.task_id for t in s_inc.selected_tasks], [f"TASK-003-{sha2[:7]}"])
@@ -1371,7 +1392,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # --dry-run --overwrite on populated dir performs zero deletions
         s_dry_ow = miner.mine_tasks_with_summary(
             out_dir,
-            config=MineConfig(max_tasks=5, dry_run=True, overwrite=True, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, dry_run=True, overwrite=True, strategy="recent"),
         )
         self.assertEqual(len(s_dry_ow.selected_tasks), 2)
         self.assertTrue(t1_dir.exists())
@@ -1381,7 +1402,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         # --overwrite (without dry_run) rewrites cleanly starting at TASK-001 without duplicate SHA dirs while preserving TASK-002-custom-manual
         s_ow = miner.mine_tasks_with_summary(
             out_dir,
-            config=MineConfig(max_tasks=5, overwrite=True, strategy="recent"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, overwrite=True, strategy="recent"),
         )
         self.assertEqual([t.task_id for t in s_ow.selected_tasks], [f"TASK-001-{sha2[:7]}", f"TASK-002-{sha1[:7]}"])
         self.assertFalse((out_dir / f"TASK-003-{sha2[:7]}").exists())
@@ -1418,6 +1439,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             self.tmp_dir / "lit_out",
             config=MineConfig(
                 max_tasks=5,
+                min_src_lines=1,
                 rev_range=f"{self.base_sha}..{lit_sha}",
                 auto_test_cmd=True,
                 strategy="recent",
@@ -1446,7 +1468,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
         )
         s_lat = GitTaskMiner(self.repo_dir).mine_tasks_with_summary(
             self.tmp_dir / "latin_out",
-            config=MineConfig(max_tasks=5, rev_range=f"{lit_sha}..{latin1_sha}", history_mode="commits"),
+            config=MineConfig(max_tasks=5, min_src_lines=1, rev_range=f"{lit_sha}..{latin1_sha}", history_mode="commits"),
         )
         self.assertEqual(len(s_lat.selected_tasks), 1)
 
@@ -1569,6 +1591,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             out_dir,
             config=MineConfig(
                 max_tasks=10,
+                min_src_lines=1,
                 rev_range=f"{self.base_sha}..{merge_sha}",
                 history_mode="auto",
                 auto_test_cmd=True,
@@ -1617,6 +1640,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             inc_dir,
             config=MineConfig(
                 max_tasks=10,
+                min_src_lines=1,
                 rev_range=f"{merge_sha}..{merge2_sha}",
                 history_mode="auto",
                 auto_test_cmd=True,
@@ -1627,6 +1651,7 @@ class TestPhase2RepresentativeMiner(unittest.TestCase):
             inc_dir,
             config=MineConfig(
                 max_tasks=10,
+                min_src_lines=1,
                 rev_range=f"{merge_sha}..{merge2_sha}",
                 history_mode="auto",
                 auto_test_cmd=True,

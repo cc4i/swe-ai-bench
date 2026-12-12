@@ -906,11 +906,16 @@ class CommandTemplateAdapter(BaseToolAdapter):
 
 def create_adapter(entry: MatrixEntry) -> BaseToolAdapter:
     """Factory returning the appropriate tool adapter for a MatrixEntry."""
-    if entry.argv is not None:
-        return CommandTemplateAdapter(argv=entry.argv)
-    if entry.command_template is not None:
-        return CommandTemplateAdapter(command_template=entry.command_template)
     tool_norm = entry.tool.lower().strip()
+    if entry.argv is not None or entry.command_template is not None:
+        adapter = (
+            CommandTemplateAdapter(argv=entry.argv)
+            if entry.argv is not None
+            else CommandTemplateAdapter(command_template=entry.command_template)
+        )
+        if tool_norm in ("antigravity", "agy") and Path(adapter._tokens[0]).name == "agy":
+            adapter.uses_antigravity_brain = True
+        return adapter
     if tool_norm in ("antigravity", "agy"):
         return AntigravityAdapter()
     if tool_norm in ("claude-code", "claude"):
