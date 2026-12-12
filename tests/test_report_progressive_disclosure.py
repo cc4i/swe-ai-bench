@@ -1273,5 +1273,225 @@ class TestGroup3HtmlProgressiveDisclosure(unittest.TestCase):
         self.assertIn("🏆 #1 Speed &amp; Eng", slow_row)
 
 
+class TestGroup4V16DiagnosticsDisclosure(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="swe_bench_pd_v16_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_v16_diagnostics_verified_timeout_thinking_cw_context_tool_mix_and_legacy_fallback(self) -> None:
+        from swe_ai_bench.report import _aggregate_groups, generate_reports
+
+        v16_passed = BenchmarkRunRecord(
+            benchmark_run_id="cfg-v16-T1-t1",
+            timestamp="2026-12-12T00:00:00Z",
+            meta=RunMeta(
+                repo_path="/tmp/repo",
+                base_commit="abc",
+                task="T1",
+                tool="antigravity",
+                model="opus-5.5-high",
+                config_id="cfg-v16",
+                label="AGY Opus v16",
+                trial_index=1,
+            ),
+            correctness=CorrectnessMetrics(
+                pass_at_1=True,
+                tests_passed=4,
+                tests_failed=0,
+                regression_delta=0,
+                verification_exit_code=0,
+                failure_reason="passed",
+                fail_to_pass_passed=2,
+                fail_to_pass_total=2,
+            ),
+            efficiency=EfficiencyMetrics(
+                total_turns=4,
+                patch_application_failures=0,
+                files_inspected=5,
+                files_edited=2,
+                file_relevance_precision=0.8,
+                error_self_correction_ratio=1.0,
+                hook_denials=0,
+                tool_calls_read=6,
+                tool_calls_edit=2,
+                tool_calls_bash=4,
+                tool_calls_other=1,
+            ),
+            economics=EconomicsMetrics(
+                prompt_tokens=100_000,
+                completion_tokens=4_000,
+                token_in_out_ratio=25.0,
+                wall_clock_seconds=45.0,
+                timed_out=False,
+                estimated_cost_usd=0.30,
+                uncached_input_tokens=20_000,
+                cache_read_tokens=80_000,
+                cache_creation_tokens=0,
+                cache_hit_rate=0.8,
+                telemetry_source="transcript",
+                cost_source="pricing_table",
+                thinking_tokens=2_000,
+                turn1_prompt_tokens=18_000,
+                peak_prompt_tokens=64_000,
+                cache_write_unmeasured=True,
+                estimated_cache_write_tokens=15_000,
+            ),
+            hygiene=HygieneMetrics(
+                lines_added=10,
+                lines_deleted=2,
+                ground_truth_lines_changed=12,
+                diff_churn_score=1.0,
+                dependency_hallucination_count=0,
+                new_linter_warnings=0,
+            ),
+        )
+        v16_timeout_verified = BenchmarkRunRecord(
+            benchmark_run_id="cfg-v16-T2-t1",
+            timestamp="2026-12-12T00:00:00Z",
+            meta=RunMeta(
+                repo_path="/tmp/repo",
+                base_commit="abc",
+                task="T2",
+                tool="antigravity",
+                model="opus-5.5-high",
+                config_id="cfg-v16",
+                label="AGY Opus v16",
+                trial_index=1,
+            ),
+            correctness=CorrectnessMetrics(
+                pass_at_1=False,
+                tests_passed=4,
+                tests_failed=0,
+                regression_delta=0,
+                verification_exit_code=0,
+                failure_reason="timeout",
+                fail_to_pass_passed=2,
+                fail_to_pass_total=2,
+            ),
+            efficiency=EfficiencyMetrics(
+                total_turns=6,
+                patch_application_failures=0,
+                files_inspected=5,
+                files_edited=2,
+                file_relevance_precision=0.8,
+                error_self_correction_ratio=1.0,
+                hook_denials=0,
+                tool_calls_read=8,
+                tool_calls_edit=4,
+                tool_calls_bash=2,
+                tool_calls_other=0,
+            ),
+            economics=EconomicsMetrics(
+                prompt_tokens=100_000,
+                completion_tokens=4_000,
+                token_in_out_ratio=25.0,
+                wall_clock_seconds=300.0,
+                timed_out=True,
+                estimated_cost_usd=0.30,
+                uncached_input_tokens=20_000,
+                cache_read_tokens=80_000,
+                cache_creation_tokens=0,
+                cache_hit_rate=0.8,
+                telemetry_source="transcript",
+                cost_source="pricing_table",
+                thinking_tokens=2_000,
+                turn1_prompt_tokens=20_000,
+                peak_prompt_tokens=72_000,
+                cache_write_unmeasured=True,
+                estimated_cache_write_tokens=20_000,
+            ),
+            hygiene=HygieneMetrics(
+                lines_added=10,
+                lines_deleted=2,
+                ground_truth_lines_changed=12,
+                diff_churn_score=1.0,
+                dependency_hallucination_count=0,
+                new_linter_warnings=0,
+            ),
+        )
+        legacy_rec = _make_rec(
+            task="T1",
+            tool="codex",
+            model="gpt-5.2",
+            config_id="cfg-legacy",
+            label="Legacy Codex",
+            passed=True,
+        )
+
+        summaries = {s["config_id"]: s for s in _aggregate_groups([v16_passed, v16_timeout_verified, legacy_rec])}
+        s_v16 = summaries["cfg-v16"]
+        self.assertEqual(s_v16["resolved"], 1)
+        self.assertEqual(s_v16["pass_rate_pct"], 50.0)
+        self.assertEqual(s_v16["verified_patch_on_timeout_runs"], 1)
+        self.assertEqual(s_v16["avg_thinking_tokens"], 2_000)
+        self.assertEqual(s_v16["avg_turn1_prompt_tokens"], 19_000)
+        self.assertEqual(s_v16["avg_peak_prompt_tokens"], 68_000)
+        self.assertTrue(s_v16["has_context_metrics"])
+        self.assertTrue(s_v16["has_tool_mix_metrics"])
+        self.assertEqual(s_v16["avg_tool_reads"], 7.0)
+        self.assertEqual(s_v16["avg_tool_edits"], 3.0)
+        self.assertEqual(s_v16["avg_tool_bash"], 3.0)
+        self.assertEqual(s_v16["cache_write_unmeasured_runs"], 2)
+        self.assertEqual(s_v16["total_estimated_cache_write_tokens"], 35_000)
+
+        s_leg = summaries["cfg-legacy"]
+        self.assertEqual(s_leg["verified_patch_on_timeout_runs"], 0)
+        self.assertFalse(s_leg["has_context_metrics"])
+        self.assertFalse(s_leg["has_tool_mix_metrics"])
+
+        paths = generate_reports([v16_passed, v16_timeout_verified, legacy_rec], self.tmp_dir / "diag_out")
+        md = paths["markdown"].read_text(encoding="utf-8")
+        html_text = paths["html"].read_text(encoding="utf-8")
+
+        # Tier 1 keeps strict 8 columns and strict Pass@1
+        exec_block = html_text.split('id="exec-table"')[1].split("</table>")[0]
+        self.assertEqual(len(re.findall(r"<th\b", exec_block)), 8)
+
+        # Tier 2.1 (+1 verified on timeout)
+        md_21 = md.split("### 2.1 Outcome & Code Quality")[1].split("### 2.2")[0]
+        self.assertIn("(+1 verified on timeout)", md_21)
+        self.assertIn("**50.0%** (1/2)", md_21)
+
+        # Tier 2.2 thinking split + CW unmeasured warning
+        md_22 = md.split("### 2.2 Cost & Token Efficiency")[1].split("### 2.3")[0]
+        self.assertIn("(think 2.0k)", md_22)
+        self.assertIn("⚠ CW unmeasured", md_22)
+        self.assertIn("35.0k", md_22)
+
+        # Tier 2.3 Context (T1 / Peak) & Tool Mix (R/E/B) + '-' fallback for legacy row
+        md_23 = md.split("### 2.3 Agentic Trajectory & Navigation")[1].split("### 2.4")[0]
+        self.assertIn("Context (T1 / Peak)", md_23)
+        self.assertIn("Tool Mix (R/E/B)", md_23)
+        self.assertIn("19.0k / 68.0k", md_23)
+        self.assertIn("7.0/3.0/3.0", md_23)
+        legacy_row_23 = [ln for ln in md_23.splitlines() if "Legacy Codex" in ln][0]
+        self.assertIn("| - | - |", legacy_row_23)
+
+        # Tier 4.1 thinking split & Tier 4.3/4.4 formula rows without forbidden literals
+        md_41 = md.split("### 4.1 Per-Task Run Matrix")[1].split("### 4.2")[0]
+        self.assertIn("(think 2.0k)", md_41)
+        md_43 = md.split("### 4.3 Metric Formulas & Field Mapping")[1]
+        self.assertIn("thinking_tokens", md_43)
+        for forbidden in ("Lowest CPRT", "Cost ROI", "🏆 #1 Speed &amp; Eng", "💎 #1 Pure Accuracy &amp; Quality"):
+            self.assertNotIn(forbidden, md_43)
+
+        # HTML parity checks
+        tier2_html = html_text.split('id="tier-2"')[1].split('id="tier-3"')[0]
+        self.assertIn("(+1 verified on timeout)", tier2_html)
+        self.assertIn("(think 2.0k)", tier2_html)
+        self.assertIn("⚠ CW unmeasured", tier2_html)
+        self.assertIn("Context (T1 / Peak)", tier2_html)
+        self.assertIn("Tool Mix (R/E/B)", tier2_html)
+        self.assertIn("19.0k / 68.0k", tier2_html)
+        self.assertIn("7.0/3.0/3.0", tier2_html)
+        tier4_html = html_text.split('id="tier-4"')[1]
+        self.assertIn("(think 2.0k)", tier4_html)
+        appendix_44 = tier4_html.split("4.4 Metric Formulas &amp; Field Mapping")[1].split("</details>")[0]
+        for forbidden in ("Lowest CPRT", "Cost ROI", "🏆 #1 Speed &amp; Eng", "💎 #1 Pure Accuracy &amp; Quality"):
+            self.assertNotIn(forbidden, appendix_44)
+
+
 if __name__ == "__main__":
     unittest.main()

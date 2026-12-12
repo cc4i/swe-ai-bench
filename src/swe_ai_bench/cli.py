@@ -27,7 +27,12 @@ from swe_ai_bench.refiner import (
     RefineSummary,
     TaskPromptRefiner,
 )
-from swe_ai_bench.report import generate_reports, load_records_from_jsonl, load_task_catalog
+from swe_ai_bench.report import (
+    generate_reports,
+    load_records_from_jsonl,
+    load_task_catalog,
+    rescore_records,
+)
 from swe_ai_bench.runner import BenchmarkOrchestrator
 
 
@@ -51,7 +56,9 @@ _ALLOWED_MATRIX_KEYS = frozenset(
         "pricing",
     }
 )
-_ALLOWED_PRICING_KEYS = frozenset({"input", "output", "cache_read", "cache_write"})
+_ALLOWED_PRICING_KEYS = frozenset(
+    {"input", "output", "cache_read", "cache_write", "cache_write_1h"}
+)
 _MATRIX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -433,12 +440,42 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Fail fast (exit 2) before execution if any task has prompt_quality == 'needs_review'",
     )
+    p_run.add_argument(
+        "--isolate-global-config",
+        action="store_true",
+        default=False,
+        help="Isolate workstation-global skills, rules, plugins, hooks, and MCP configs while retaining allowlisted auth",
+    )
 
     # 4. report
     p_rep = sub.add_parser("report", help="Regenerate Markdown & HTML reports from results.jsonl")
     p_rep.add_argument("--input", type=Path, required=True, help="Path to results.jsonl")
     p_rep.add_argument("--output-dir", type=Path, required=True, help="Output directory for reports")
     p_rep.add_argument("--tasks-dir", type=Path, default=None, help="Optional tasks directory for meta.json lookup")
+    p_rep.add_argument(
+        "--rescore",
+        action="store_true",
+        default=False,
+        help="Non-destructively re-parse archive logs and/or re-price results.jsonl into a distinct --output-dir",
+    )
+    p_rep.add_argument(
+        "--pricing",
+        type=Path,
+        default=None,
+        help="Optional JSON pricing catalog file (USD per 1M tokens; requires --rescore or --estimate-unmeasured-cache-writes)",
+    )
+    p_rep.add_argument(
+        "--estimate-unmeasured-cache-writes",
+        action="store_true",
+        default=False,
+        help="Opt-in sensitivity pricing transferring lower-bound cache writes from uncached input (implies --rescore)",
+    )
+    p_rep.add_argument(
+        "--cache-write-ttl",
+        choices=("5m", "1h"),
+        default="5m",
+        help="Cache-write TTL rate for sensitivity estimation: 5m (default) or 1h",
+    )
 
     # 5. monitor
     p_mon = sub.add_parser(
@@ -803,6 +840,7 @@ def main(argv: list[str] | None = None) -> int:
                 pricing_overrides=pricing_overrides,
                 sandbox_isolation=args.sandbox_isolation,
                 strict_tasks=args.strict_tasks,
+                isolate_global_config=args.isolate_global_config,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -815,7 +853,33 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "report":
+        rescore_requested = bool(args.rescore or args.estimate_unmeasured_cache_writes)
+        if args.pricing is not None and not rescore_requested:
+            print(
+                "Error: --pricing on 'report' requires --rescore or --estimate-unmeasured-cache-writes.",
+                file=sys.stderr,
+            )
+            return 2
+        if rescore_requested and (args.output_dir / "results.jsonl").resolve() == args.input.resolve():
+            print(
+                "Error: --rescore cannot overwrite --input results.jsonl in place; specify a distinct --output-dir.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            pricing_catalog = _load_pricing_file(args.pricing) if args.pricing is not None else None
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         records = load_records_from_jsonl(args.input)
+        if rescore_requested:
+            records = rescore_records(
+                records,
+                archive_root=args.input.parent,
+                custom_pricing_catalog=pricing_catalog,
+                estimate_unmeasured_cache_writes=args.estimate_unmeasured_cache_writes,
+                cache_write_ttl=args.cache_write_ttl,
+            )
         task_catalog = load_task_catalog(args.tasks_dir)
         paths = generate_reports(records, args.output_dir, task_catalog=task_catalog)
         print(f"Regenerated reports: {paths['markdown']} and {paths['html']}")

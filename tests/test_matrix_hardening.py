@@ -518,8 +518,8 @@ class TestGroup2AdaptersTelemetryAndParsers(unittest.TestCase):
         self.assertAlmostEqual(t_agy["cache_hit_rate"], 0.9)
         self.assertEqual(t_agy["telemetry_source"], "transcript")
         self.assertEqual(t_agy["cost_source"], "pricing_table")
-        # Cost: 10k*4/1M + 90k*0.4/1M + 500*20/1M = 0.04 + 0.036 + 0.01 = 0.086
-        self.assertAlmostEqual(t_agy["estimated_cost_usd"], 0.086, places=5)
+        # Cost: 10k*4/1M + 90k*0.2/1M + 500*20/1M = 0.04 + 0.018 + 0.01 = 0.068
+        self.assertAlmostEqual(t_agy["estimated_cost_usd"], 0.068, places=5)
 
         # 2. Claude Code JSON (disjoint + cache_creation + provider total_cost_usd)
         claude_stdout = json.dumps(
@@ -2465,7 +2465,7 @@ class TestAmendmentA2SandboxIsolationAndDiagnostics(unittest.TestCase):
         import swe_ai_bench.runner as runner_mod
         from swe_ai_bench.runner import BenchmarkOrchestrator, build_agent_prompt
 
-        self.assertEqual(runner_mod.HARNESS_SCHEMA_VERSION, "2026-12-11.a2")
+        self.assertEqual(runner_mod.HARNESS_SCHEMA_VERSION, "2026-12-12.v1.6")
         prompt = build_agent_prompt("# Task\nFix add.", 600)
         self.assertIn("Autonomous benchmark mode:", prompt)
         self.assertIn("AGENTS.md, CLAUDE.md, or agent rule files", prompt)

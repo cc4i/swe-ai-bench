@@ -68,7 +68,8 @@ class TestRunnerAndReport(unittest.TestCase):
                 "--model",
                 "claude-opus-5-5",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--dangerously-skip-permissions",
             ],
         )

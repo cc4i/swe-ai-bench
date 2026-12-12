@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import replace
 import html
 import json
 import math
@@ -13,7 +14,11 @@ import threading
 from typing import Any
 
 from swe_ai_bench.models import BenchmarkRunRecord, normalize_canonical_model
-from swe_ai_bench.telemetry import is_telemetry_measured
+from swe_ai_bench.telemetry import (
+    is_telemetry_measured,
+    parse_agent_telemetry,
+    reprice_telemetry_totals,
+)
 
 DEFAULT_TASK_CATALOG: dict[str, dict[str, str]] = {}
 
@@ -385,6 +390,18 @@ def _aggregate_groups(records: list[BenchmarkRunRecord]) -> list[dict[str, Any]]
         total_dep_hallucinations = sum(r.hygiene.dependency_hallucination_count for r in runs)
         timed_out_runs = sum(1 for r in runs if r.economics.timed_out)
         timeout_rate_pct = round((timed_out_runs / float(total)) * 100.0, 1) if total > 0 else 0.0
+        verified_patch_on_timeout_runs = sum(
+            1
+            for r in runs
+            if (
+                not r.correctness.pass_at_1
+                and r.correctness.failure_reason == "timeout"
+                and r.correctness.verification_exit_code == 0
+                and r.correctness.regression_delta == 0
+                and r.correctness.tests_failed == 0
+                and r.correctness.tests_passed > 0
+            )
+        )
 
         total_prompt_sum = sum(r.economics.prompt_tokens for r in runs)
         total_completion_sum = sum(r.economics.completion_tokens for r in runs)
@@ -395,6 +412,45 @@ def _aggregate_groups(records: list[BenchmarkRunRecord]) -> list[dict[str, Any]]
         avg_prompt_tokens = int(round(total_prompt_sum / float(total))) if total else 0
         avg_completion_tokens = int(round(total_completion_sum / float(total))) if total else 0
         avg_total_tokens = avg_prompt_tokens + avg_completion_tokens
+        avg_thinking_tokens = (
+            int(round(sum(r.economics.thinking_tokens for r in runs) / float(total))) if total else 0
+        )
+        avg_turn1_prompt_tokens = (
+            int(round(sum(r.economics.turn1_prompt_tokens for r in runs) / float(total)))
+            if total
+            else 0
+        )
+        avg_peak_prompt_tokens = (
+            int(round(sum(r.economics.peak_prompt_tokens for r in runs) / float(total)))
+            if total
+            else 0
+        )
+        has_context_metrics = any(
+            r.economics.turn1_prompt_tokens > 0 or r.economics.peak_prompt_tokens > 0 for r in runs
+        )
+        has_tool_mix_metrics = any(
+            (
+                r.efficiency.tool_calls_read
+                + r.efficiency.tool_calls_edit
+                + r.efficiency.tool_calls_bash
+                + r.efficiency.tool_calls_other
+            )
+            > 0
+            for r in runs
+        )
+        avg_tool_reads = (
+            round(sum(r.efficiency.tool_calls_read for r in runs) / float(total), 1) if total else 0.0
+        )
+        avg_tool_edits = (
+            round(sum(r.efficiency.tool_calls_edit for r in runs) / float(total), 1) if total else 0.0
+        )
+        avg_tool_bash = (
+            round(sum(r.efficiency.tool_calls_bash for r in runs) / float(total), 1) if total else 0.0
+        )
+        cache_write_unmeasured_runs = sum(1 for r in runs if r.economics.cache_write_unmeasured)
+        total_estimated_cache_write_tokens = sum(
+            r.economics.estimated_cache_write_tokens for r in runs
+        )
         avg_uncached_input_tokens = (
             int(round(sum(r.economics.uncached_input_tokens for r in runs) / float(total)))
             if total
@@ -516,6 +572,18 @@ def _aggregate_groups(records: list[BenchmarkRunRecord]) -> list[dict[str, Any]]
                 "min_latency_sec": min_latency_sec,
                 "max_latency_sec": max_latency_sec,
                 "timeout_rate_pct": timeout_rate_pct,
+                # Additive v1.6.0 diagnostics
+                "verified_patch_on_timeout_runs": verified_patch_on_timeout_runs,
+                "avg_thinking_tokens": avg_thinking_tokens,
+                "avg_turn1_prompt_tokens": avg_turn1_prompt_tokens,
+                "avg_peak_prompt_tokens": avg_peak_prompt_tokens,
+                "has_context_metrics": has_context_metrics,
+                "has_tool_mix_metrics": has_tool_mix_metrics,
+                "avg_tool_reads": avg_tool_reads,
+                "avg_tool_edits": avg_tool_edits,
+                "avg_tool_bash": avg_tool_bash,
+                "cache_write_unmeasured_runs": cache_write_unmeasured_runs,
+                "total_estimated_cache_write_tokens": total_estimated_cache_write_tokens,
             }
         )
 
@@ -837,6 +905,16 @@ _METRIC_FORMULA_ROWS: tuple[tuple[str, str, str], ...] = (
         "economics.wall_clock_seconds, economics.timed_out",
         "R-7 linear-interpolated percentiles pos = (q / 100) * (n - 1) matching statistics.median at P50; Resolved Mean vs All-Runs Mean; Timeout Rate = timed_out / scorable_runs * 100",
     ),
+    (
+        "Thinking Split, Context (T1 / Peak) & Tool Mix",
+        "economics.thinking_tokens, economics.turn1_prompt_tokens, economics.peak_prompt_tokens, efficiency.tool_calls_{read,edit,bash,other}",
+        "thinking_tokens tracks reasoning tokens already included in normalized completion_tokens; Turn-1 and Peak per-turn prompt context plus R/E/B tool-call mix render '-' on legacy pre-v1.6 archives",
+    ),
+    (
+        "Cache-Write Provenance & Verified-on-Timeout",
+        "economics.cache_write_unmeasured, economics.estimated_cache_write_tokens, economics.cache_creation_1h_tokens, correctness.verification_exit_code",
+        "cache_write_unmeasured flags Anthropic runs lacking cache_creation_tokens with lower-bound delta cache_read estimates (opt-in sensitivity via --estimate-unmeasured-cache-writes --cache-write-ttl 5m|1h); (+K verified on timeout) stays diagnostic while pass_at_1 remains False",
+    ),
 )
 
 
@@ -1052,8 +1130,12 @@ def _build_markdown_report(
         reg_str = f"{s['regression_rate_pct']:.1f}% ({s['regression_runs']}/{s['runs']} · {s['total_regressions']} P2P)"
         churn_str = f"{s['avg_churn']:.2f}x (+{s['avg_lines_added']:.1f} / -{s['avg_lines_deleted']:.1f})"
         lint_str = f"{s['lint_clean_rate_pct']:.1f}% ({s['total_lint_warnings']}w)"
+        vto_n = int(s.get("verified_patch_on_timeout_runs", 0))
+        pass_21 = f"**{s['pass_rate_pct']}%** ({s['resolved']}/{s['runs']})" + (
+            f" (+{vto_n} verified on timeout)" if vto_n > 0 else ""
+        )
         lines.append(
-            f"| `{disp}` (`{tool_esc}`) | **{s['pass_rate_pct']}%** ({s['resolved']}/{s['runs']}) | "
+            f"| `{disp}` (`{tool_esc}`) | {pass_21} | "
             f"{f2p_str} | {reg_str} | {churn_str} | {lint_str} | {s['total_dep_hallucinations']} |"
         )
     lines.extend(
@@ -1079,9 +1161,11 @@ def _build_markdown_report(
             if s["effective_tokens_per_pass"] is not None
             else "N/A"
         )
+        avg_think = int(s.get("avg_thinking_tokens", 0))
+        think_suffix = f" (think {_format_compact_tokens(avg_think)})" if avg_think > 0 else ""
         avg_tok_io = (
             f"{_format_compact_tokens(s['avg_prompt_tokens'])} / "
-            f"{_format_compact_tokens(s['avg_completion_tokens'])}"
+            f"{_format_compact_tokens(s['avg_completion_tokens'])}{think_suffix}"
         )
         ratio_str = f"{s['token_in_out_ratio']:.1f}:1" if s["token_in_out_ratio"] is not None else "N/A"
         cache_str = (
@@ -1091,9 +1175,16 @@ def _build_markdown_report(
         prov_str = _escape_md_cell(
             f"{', '.join(s['telemetry_sources'])} / {', '.join(s['cost_sources'])}"
         )
+        cw_unmeasured_n = int(s.get("cache_write_unmeasured_runs", 0))
+        cw_est_total = int(s.get("total_estimated_cache_write_tokens", 0))
+        cw_note = (
+            f" ⚠ CW unmeasured (≥{_format_compact_tokens(cw_est_total)})"
+            if cw_est_total > 0
+            else " ⚠ CW unmeasured"
+        ) if cw_unmeasured_n > 0 else ""
         lines.append(
             f"| `{disp}` (`{tool_esc}`) | {cprt_val} | ${s['avg_cost_usd']:.4f} | "
-            f"{eff_tok} | {avg_tok_io} | {ratio_str} | {cache_str} | `{prov_str}` |"
+            f"{eff_tok} | {avg_tok_io} | {ratio_str} | {cache_str} | `{prov_str}`{cw_note} |"
         )
 
     lines.extend(
@@ -1101,19 +1192,31 @@ def _build_markdown_report(
             "",
             "### 2.3 Agentic Trajectory & Navigation",
             "",
-            "| Configuration | Avg Turns | Files (Insp / Edit) | File Precision | Patch Apply Fails | Error Self-Correction | Hook Denials | Failure Modes (9-State) |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+            "| Configuration | Avg Turns | Files (Insp / Edit) | File Precision | Patch Apply Fails | Error Self-Correction | Hook Denials | Context (T1 / Peak) | Tool Mix (R/E/B) | Failure Modes (9-State) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ]
     )
     for s in ordered:
         disp = _escape_md_cell(_display_name_for_summary(s))
         tool_esc = _escape_md_cell(s["tool"])
         fail_full = _escape_md_cell(_format_failure_summary(s["failure_counts"]))
+        ctx_str = (
+            f"{_format_compact_tokens(s['avg_turn1_prompt_tokens'])} / "
+            f"{_format_compact_tokens(s['avg_peak_prompt_tokens'])}"
+            if s.get("has_context_metrics")
+            else "-"
+        )
+        mix_str = (
+            f"{s['avg_tool_reads']:.1f}/{s['avg_tool_edits']:.1f}/{s['avg_tool_bash']:.1f}"
+            if s.get("has_tool_mix_metrics")
+            else "-"
+        )
         lines.append(
             f"| `{disp}` (`{tool_esc}`) | {s['avg_turns']:.1f} | "
             f"{s['avg_files_inspected']:.1f} / {s['avg_files_edited']:.1f} | "
             f"{s['avg_precision']:.2f} | {s['total_patch_failures']} | "
-            f"{s['avg_self_correction']:.2f} | {s['total_hook_denials']} | `{fail_full}` |"
+            f"{s['avg_self_correction']:.2f} | {s['total_hook_denials']} | "
+            f"{ctx_str} | {mix_str} | `{fail_full}` |"
         )
 
     lines.extend(
@@ -1262,9 +1365,14 @@ def _build_markdown_report(
         task_label_safe = html.escape(r.meta.task.replace("\r", " ").replace("\n", " ")).replace("|", "&#124;")
         task_cell = f'<abbr title="{hover_title}"><code>{task_label_safe}</code></abbr>'
         cfg_cell = f"`{_escape_md_cell(r.meta.tool)}` · `{_escape_md_cell(r.meta.model)}` · t{r.meta.trial_index}"
+        tok_think = (
+            f" (think {_format_compact_tokens(r.economics.thinking_tokens)})"
+            if r.economics.thinking_tokens > 0
+            else ""
+        )
         tok_cell = (
             f"{_format_compact_tokens(r.economics.prompt_tokens)} / "
-            f"{_format_compact_tokens(r.economics.completion_tokens)}"
+            f"{_format_compact_tokens(r.economics.completion_tokens)}{tok_think}"
         )
         files_cell = (
             f"{r.efficiency.files_inspected}/{r.efficiency.files_edited} · "
@@ -1508,10 +1616,12 @@ def _render_pillar_tables_html(summaries: list[dict[str, Any]]) -> str:
         )
         reg_str = f"{s['regression_rate_pct']:.1f}% ({s['regression_runs']}/{s['runs']} · {s['total_regressions']} P2P)"
         lint_str = f"{s['lint_clean_rate_pct']:.1f}% ({s['total_lint_warnings']}w)"
+        vto_n = int(s.get("verified_patch_on_timeout_runs", 0))
+        vto_sub = f'<div class="cell-sub">(+{vto_n} verified on timeout)</div>' if vto_n > 0 else ""
         p1_rows.append(
             f"<tr>"
             f"<td>{cfg_cell}</td>"
-            f"<td><strong>{s['pass_rate_pct']}%</strong> ({s['resolved']}/{s['runs']})</td>"
+            f"<td><strong>{s['pass_rate_pct']}%</strong> ({s['resolved']}/{s['runs']}){vto_sub}</td>"
             f"<td>{html.escape(f2p_str, quote=True)}</td>"
             f"<td>{html.escape(reg_str, quote=True)}</td>"
             f"<td>{s['avg_churn']:.2f}x<div class=\"cell-sub\">+{s['avg_lines_added']:.1f} / -{s['avg_lines_deleted']:.1f}</div></td>"
@@ -1532,10 +1642,18 @@ def _render_pillar_tables_html(summaries: list[dict[str, Any]]) -> str:
             eff_html = "N/A"
         avg_in = int(s["avg_prompt_tokens"])
         avg_out = int(s["avg_completion_tokens"])
+        avg_think = int(s.get("avg_thinking_tokens", 0))
         avg_uncached = int(s["avg_uncached_input_tokens"])
+        think_sub = (
+            f'<div class="cell-sub" title="{avg_think:,} thinking tokens">'
+            f"(think {html.escape(_format_compact_tokens(avg_think), quote=True)})</div>"
+            if avg_think > 0
+            else ""
+        )
         tok_io_html = (
             f'<span title="{avg_in:,} tokens">{html.escape(_format_compact_tokens(avg_in), quote=True)}</span> / '
             f'<span title="{avg_out:,} tokens">{html.escape(_format_compact_tokens(avg_out), quote=True)}</span>'
+            f"{think_sub}"
         )
         ratio_str = f"{s['token_in_out_ratio']:.1f}:1" if s["token_in_out_ratio"] is not None else "N/A"
         cache_html = (
@@ -1547,6 +1665,18 @@ def _render_pillar_tables_html(summaries: list[dict[str, Any]]) -> str:
             f"{', '.join(s['telemetry_sources'])} / {', '.join(s['cost_sources'])}",
             quote=True,
         )
+        cw_unmeasured_n = int(s.get("cache_write_unmeasured_runs", 0))
+        cw_est_total = int(s.get("total_estimated_cache_write_tokens", 0))
+        cw_warn_text = (
+            f"⚠ CW unmeasured (≥{_format_compact_tokens(cw_est_total)})"
+            if cw_est_total > 0
+            else "⚠ CW unmeasured"
+        )
+        cw_sub = (
+            f'<div class="cell-sub" style="color:#fbbf24;">{html.escape(cw_warn_text, quote=True)}</div>'
+            if cw_unmeasured_n > 0
+            else ""
+        )
         p2_rows.append(
             f"<tr>"
             f"<td>{cfg_cell}</td>"
@@ -1556,11 +1686,22 @@ def _render_pillar_tables_html(summaries: list[dict[str, Any]]) -> str:
             f"<td>{tok_io_html}</td>"
             f"<td>{html.escape(ratio_str, quote=True)}</td>"
             f"<td>{cache_html}</td>"
-            f"<td><code>{prov_str}</code></td>"
+            f"<td><code>{prov_str}</code>{cw_sub}</td>"
             f"</tr>"
         )
 
         # Pillar 2.3: Agentic Trajectory & Navigation
+        ctx_str = (
+            f"{_format_compact_tokens(s['avg_turn1_prompt_tokens'])} / "
+            f"{_format_compact_tokens(s['avg_peak_prompt_tokens'])}"
+            if s.get("has_context_metrics")
+            else "-"
+        )
+        mix_str = (
+            f"{s['avg_tool_reads']:.1f}/{s['avg_tool_edits']:.1f}/{s['avg_tool_bash']:.1f}"
+            if s.get("has_tool_mix_metrics")
+            else "-"
+        )
         p3_rows.append(
             f"<tr>"
             f"<td>{cfg_cell}</td>"
@@ -1570,6 +1711,8 @@ def _render_pillar_tables_html(summaries: list[dict[str, Any]]) -> str:
             f"<td>{s['total_patch_failures']}</td>"
             f"<td>{s['avg_self_correction']:.2f}</td>"
             f"<td>{s['total_hook_denials']}</td>"
+            f"<td>{html.escape(ctx_str, quote=True)}</td>"
+            f"<td>{html.escape(mix_str, quote=True)}</td>"
             f"<td>{_render_failure_bars_html(s['failure_counts'], s['runs'])}</td>"
             f"</tr>"
         )
@@ -1639,6 +1782,8 @@ def _render_pillar_tables_html(summaries: list[dict[str, Any]]) -> str:
               <th>Patch Apply Fails</th>
               <th>Error Self-Correction</th>
               <th>Hook Denials</th>
+              <th>Context (T1 / Peak)</th>
+              <th>Tool Mix (R/E/B)</th>
               <th>Failure Modes (9-State)</th>
             </tr>
           </thead>
@@ -2238,9 +2383,17 @@ def _build_html_report(
         reason_attr = html.escape(r.correctness.failure_reason, quote=True)
         tok_in = int(r.economics.prompt_tokens)
         tok_out = int(r.economics.completion_tokens)
+        tok_think_n = int(r.economics.thinking_tokens)
+        tok_think_sub = (
+            f'<div class="cell-sub" title="{tok_think_n:,} thinking tokens">'
+            f"(think {html.escape(_format_compact_tokens(tok_think_n), quote=True)})</div>"
+            if tok_think_n > 0
+            else ""
+        )
         tok_cell = (
             f'<span title="{tok_in:,} tokens">{html.escape(_format_compact_tokens(tok_in), quote=True)}</span> / '
             f'<span title="{tok_out:,} tokens">{html.escape(_format_compact_tokens(tok_out), quote=True)}</span>'
+            f"{tok_think_sub}"
         )
         run_rows_html.append(
             f'<tr data-cfg="{cid_attr}" data-status="{status_cls}" '
@@ -2838,6 +2991,178 @@ def generate_reports(
         "markdown": md_path,
         "html": html_path,
     }
+
+
+def _resolve_confined_archive_dir(archive_root: Path, artifact_dir: str) -> Path | None:
+    if not artifact_dir or not artifact_dir.strip():
+        return None
+    raw_rel = Path(artifact_dir.strip())
+    if raw_rel.is_absolute():
+        return None
+    try:
+        root_resolved = archive_root.resolve()
+    except OSError:
+        return None
+    cur = root_resolved
+    for part in raw_rel.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        cur = cur / part
+        if os.path.islink(cur):
+            return None
+    try:
+        cand_resolved = cur.resolve()
+        cand_resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    if not cand_resolved.is_dir():
+        return None
+    return cand_resolved
+
+
+def _resolve_confined_archive_file(archive_root: Path, art_dir: Path, filename: str) -> Path | None:
+    try:
+        root_resolved = archive_root.resolve()
+    except OSError:
+        return None
+    cand = art_dir / filename
+    if os.path.islink(cand) or not cand.is_file():
+        return None
+    try:
+        cand.resolve().relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    return cand
+
+
+def rescore_records(
+    records: list[BenchmarkRunRecord],
+    archive_root: Path,
+    *,
+    custom_pricing_catalog: dict[str, dict[str, float]] | None = None,
+    estimate_unmeasured_cache_writes: bool = False,
+    cache_write_ttl: str = "5m",
+) -> list[BenchmarkRunRecord]:
+    """Non-destructively re-parse saved archive logs and/or re-price existing records."""
+    rescored: list[BenchmarkRunRecord] = []
+    for rec in records:
+        cloned = BenchmarkRunRecord.from_dict(rec.to_dict())
+        if cloned.economics.telemetry_source == "missing" or cloned.correctness.failure_reason == "cli_missing":
+            rescored.append(cloned)
+            continue
+
+        art_dir = _resolve_confined_archive_dir(archive_root, cloned.meta.artifact_dir)
+        stdout_file = _resolve_confined_archive_file(archive_root, art_dir, "stdout.log") if art_dir else None
+        stderr_file = _resolve_confined_archive_file(archive_root, art_dir, "stderr.log") if art_dir else None
+        transcript_file = (
+            _resolve_confined_archive_file(archive_root, art_dir, "transcript.jsonl") if art_dir else None
+        )
+
+        parsed: dict[str, Any] | None = None
+        if stdout_file is not None or transcript_file is not None:
+            stdout_text = stdout_file.read_text(encoding="utf-8", errors="ignore") if stdout_file else ""
+            stderr_text = stderr_file.read_text(encoding="utf-8", errors="ignore") if stderr_file else ""
+            parsed = parse_agent_telemetry(
+                stdout=stdout_text,
+                stderr=stderr_text,
+                edited_files=[],
+                relevant_files=[],
+                model=cloned.meta.model,
+                prompt_text="",
+                transcript_path=transcript_file,
+                worktree_path=None,
+                tool_exit_code=0,
+                pricing_override=None,
+                custom_pricing_catalog=custom_pricing_catalog,
+                tool=cloned.meta.tool,
+                allow_host_transcript_lookup=False,
+                estimate_unmeasured_cache_writes=estimate_unmeasured_cache_writes,
+                cache_write_ttl=cache_write_ttl,
+            )
+
+        if parsed is not None:
+            tool_mix_sum = (
+                int(parsed.get("tool_calls_read", 0))
+                + int(parsed.get("tool_calls_edit", 0))
+                + int(parsed.get("tool_calls_bash", 0))
+                + int(parsed.get("tool_calls_other", 0))
+            )
+            if tool_mix_sum > 0 or parsed["telemetry_source"] != "estimated":
+                cloned = replace(
+                    cloned,
+                    efficiency=replace(
+                        cloned.efficiency,
+                        tool_calls_read=int(parsed.get("tool_calls_read", 0)),
+                        tool_calls_edit=int(parsed.get("tool_calls_edit", 0)),
+                        tool_calls_bash=int(parsed.get("tool_calls_bash", 0)),
+                        tool_calls_other=int(parsed.get("tool_calls_other", 0)),
+                    ),
+                )
+
+        if parsed is not None and parsed["telemetry_source"] != "estimated":
+            p_tok = int(parsed["prompt_tokens"])
+            c_tok = int(parsed["completion_tokens"])
+            new_econ = replace(
+                cloned.economics,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                token_in_out_ratio=float(parsed["token_in_out_ratio"]),
+                estimated_cost_usd=float(parsed["estimated_cost_usd"]),
+                uncached_input_tokens=int(parsed["uncached_input_tokens"]),
+                cache_read_tokens=int(parsed["cache_read_tokens"]),
+                cache_creation_tokens=int(parsed["cache_creation_tokens"]),
+                cache_hit_rate=float(parsed["cache_hit_rate"]),
+                telemetry_source=str(parsed["telemetry_source"]),
+                cost_source=str(parsed["cost_source"]),
+                thinking_tokens=int(parsed["thinking_tokens"]),
+                cache_creation_1h_tokens=int(parsed["cache_creation_1h_tokens"]),
+                turn1_prompt_tokens=int(parsed["turn1_prompt_tokens"]),
+                peak_prompt_tokens=int(parsed["peak_prompt_tokens"]),
+                cache_write_unmeasured=bool(parsed["cache_write_unmeasured"]),
+                estimated_cache_write_tokens=int(parsed["estimated_cache_write_tokens"]),
+            )
+            rescored.append(replace(cloned, economics=new_econ))
+            continue
+
+        repriced = reprice_telemetry_totals(
+            model=cloned.meta.model,
+            uncached_input_tokens=cloned.economics.uncached_input_tokens,
+            cache_read_tokens=cloned.economics.cache_read_tokens,
+            cache_creation_tokens=cloned.economics.cache_creation_tokens,
+            cache_creation_1h_tokens=cloned.economics.cache_creation_1h_tokens,
+            completion_tokens=cloned.economics.completion_tokens,
+            telemetry_source=cloned.economics.telemetry_source,
+            provider_cost_usd=(
+                cloned.economics.estimated_cost_usd
+                if cloned.economics.cost_source == "provider"
+                else None
+            ),
+            estimated_cache_write_tokens=cloned.economics.estimated_cache_write_tokens,
+            custom_pricing_catalog=custom_pricing_catalog,
+            estimate_unmeasured_cache_writes=estimate_unmeasured_cache_writes,
+            cache_write_ttl=cache_write_ttl,
+        )
+        p_tok = int(repriced["prompt_tokens"])
+        c_read = int(repriced["cache_read_tokens"])
+        comp = cloned.economics.completion_tokens
+        new_econ = replace(
+            cloned.economics,
+            prompt_tokens=p_tok,
+            uncached_input_tokens=int(repriced["uncached_input_tokens"]),
+            cache_read_tokens=c_read,
+            cache_creation_tokens=int(repriced["cache_creation_tokens"]),
+            cache_creation_1h_tokens=int(repriced["cache_creation_1h_tokens"]),
+            cache_hit_rate=round(c_read / float(p_tok), 4) if p_tok > 0 else 0.0,
+            token_in_out_ratio=round(p_tok / float(comp), 2) if comp > 0 else float(p_tok),
+            estimated_cost_usd=float(repriced["estimated_cost_usd"]),
+            cost_source=str(repriced["cost_source"]),
+            cache_write_unmeasured=bool(repriced["cache_write_unmeasured"]),
+            estimated_cache_write_tokens=int(repriced["estimated_cache_write_tokens"]),
+        )
+        rescored.append(replace(cloned, economics=new_econ))
+    return rescored
 
 
 def load_records_from_jsonl(jsonl_path: Path) -> list[BenchmarkRunRecord]:
