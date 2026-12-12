@@ -918,6 +918,150 @@ class TestTelemetryV16(unittest.TestCase):
         self.assertEqual(tel_53["tool_calls_read"], 0)
         self.assertEqual(tel_53_no_host["telemetry_source"], "estimated")
 
+    def test_hook_denials_preserved_for_codex_rollout_and_claude_session_logs(self) -> None:
+        # 1. Codex rollout JSONL parsed -> stderr hook denial must still be counted
+        cx_rollout = self.tmp_dir / "rollout-hook.jsonl"
+        cx_rollout.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "total_token_usage": {
+                                        "input_tokens": 2000,
+                                        "cached_input_tokens": 500,
+                                        "output_tokens": 100,
+                                    }
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "function_call_output",
+                                "output": "tool call denied by pre-tool hook: SDLC Policy Violation",
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tel_cx_both = parse_agent_telemetry(
+            stdout=json.dumps({"type": "thread.started", "thread_id": "t-hook"}),
+            stderr="blocked by pre-tool hook: cannot write src/app.py\n",
+            edited_files=[],
+            relevant_files=["src/app.py"],
+            model="gpt-5.3-codex",
+            transcript_path=cx_rollout,
+            tool="codex",
+        )
+        # Rollout function_call_output denial is counted cleanly
+        self.assertEqual(tel_cx_both["hook_denials"], 1)
+
+        # Codex rollout with ONLY token_count + stderr denial must still detect stderr denial
+        cx_rollout_only_tc = self.tmp_dir / "rollout-tc-only.jsonl"
+        cx_rollout_only_tc.write_text(
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"total_token_usage": {"input_tokens": 1000, "output_tokens": 50}},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tel_cx_stderr = parse_agent_telemetry(
+            stdout="",
+            stderr="tool call denied by pre-tool hook: SDLC Policy Violation\n",
+            edited_files=[],
+            relevant_files=["src/app.py"],
+            model="gpt-5.3-codex",
+            transcript_path=cx_rollout_only_tc,
+            tool="codex",
+        )
+        self.assertEqual(tel_cx_stderr["hook_denials"], 1)
+
+        # 2. Claude session JSONL: user tool_result is_error denial is counted; zero-denial session falls back to stderr
+        cl_sess_denial = self.tmp_dir / "claude-hook-session.jsonl"
+        cl_sess_denial.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {
+                                "id": "msg_h1",
+                                "usage": {"input_tokens": 500, "output_tokens": 40},
+                                "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "src/app.py"}}],
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "message": {
+                                "content": [
+                                    {
+                                        "type": "tool_result",
+                                        "is_error": True,
+                                        "content": "tool call denied by pre-tool hook: blocked edit",
+                                    }
+                                ]
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tel_cl_sess = parse_agent_telemetry(
+            stdout="",
+            stderr="",
+            edited_files=[],
+            relevant_files=["src/app.py"],
+            model="claude-opus-5-5",
+            transcript_path=cl_sess_denial,
+            tool="claude",
+        )
+        self.assertEqual(tel_cl_sess["hook_denials"], 1)
+
+        cl_sess_clean = self.tmp_dir / "claude-clean-session.jsonl"
+        cl_sess_clean.write_text(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_h2",
+                        "usage": {"input_tokens": 500, "output_tokens": 40},
+                        "content": [],
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tel_cl_stderr = parse_agent_telemetry(
+            stdout="",
+            stderr="PreToolUse denied: SDLC Policy Violation\n",
+            edited_files=[],
+            relevant_files=["src/app.py"],
+            model="claude-opus-5-5",
+            transcript_path=cl_sess_clean,
+            tool="claude",
+        )
+        self.assertEqual(tel_cl_stderr["hook_denials"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

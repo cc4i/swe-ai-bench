@@ -1413,6 +1413,7 @@ def parse_agent_telemetry(
                     break
 
     parsed_transcripts: set[Path] = set()
+    parsed_step_transcript = False
     for t_path in transcripts_to_parse:
         try:
             resolved_t = t_path.resolve()
@@ -1477,6 +1478,9 @@ def parse_agent_telemetry(
                     r_name = r_payload.get("name")
                     if isinstance(r_name, str) and r_name:
                         _record_tool_call(t_tool_calls, r_name, adapter_tool=tool or "codex")
+                elif rp_type == "function_call_output":
+                    if _HOOK_DENIAL_RE.search(str(r_payload.get("output") or "")):
+                        transcript_hook_denials += 1
                 continue
 
             # Claude session JSONL assistant/user lines
@@ -1492,9 +1496,24 @@ def parse_agent_telemetry(
                         if isinstance(block, dict) and block.get("type") == "tool_result":
                             if block.get("is_error") is True:
                                 errors_triggered += 1
+                                raw_err = block.get("content")
+                                if isinstance(raw_err, str):
+                                    err_text = raw_err
+                                elif isinstance(raw_err, list):
+                                    err_text = " ".join(
+                                        str(part.get("text") or "")
+                                        for part in raw_err
+                                        if isinstance(part, dict)
+                                    )
+                                else:
+                                    err_text = ""
+                                if err_text and _HOOK_DENIAL_RE.search(err_text):
+                                    transcript_hook_denials += 1
                             elif errors_triggered > errors_resolved:
                                 errors_resolved += 1
                 continue
+
+            parsed_step_transcript = True
 
             if t_type_raw == "PLANNER_RESPONSE":
                 transcript_turns += 1
@@ -1591,7 +1610,7 @@ def parse_agent_telemetry(
                     t_think += tu_think
                     t_has_usage = True
 
-    if parsed_transcripts:
+    if parsed_step_transcript or transcript_hook_denials > 0:
         hook_denials = transcript_hook_denials
     else:
         denial_scan = stderr if whole_stdout_parsed else f"{stderr}\n{stdout}"

@@ -660,6 +660,79 @@ class TestV16RunnerCliAndRescore(unittest.TestCase):
         # 20k*10/1M + 80k*1/1M + 1k*40/1M = 0.20 + 0.08 + 0.04 = 0.32
         self.assertAlmostEqual(cr2.economics.estimated_cost_usd, 0.32, places=5)
 
+    def test_persist_run_artifacts_clears_stale_transcript_on_rerun(self) -> None:
+        entry = MatrixEntry(id="cfg-iso", tool="antigravity", model="opus-5.5-high")
+        out_dir = self.tmp_dir / "out_rerun"
+        orch = BenchmarkOrchestrator(
+            repo_path=self.repo_dir,
+            tasks=[self.task],
+            matrix=[entry],
+            output_dir=out_dir,
+            test_cmd=[sys.executable, "-m", "unittest", "test_app.py"],
+            tasks_dir=self.tasks_dir,
+        )
+        safe_id = "cfg-iso-TASK-001-t1-deadbeef"
+        src_tp = self.tmp_dir / "initial_transcript.jsonl"
+        src_tp.write_text('{"step_index": 1, "input_tokens": 10}\n', encoding="utf-8")
+
+        rel = orch._persist_run_artifacts(
+            safe_id,
+            raw_diff="diff",
+            verify_log="ok",
+            stdout="{}",
+            stderr="",
+            transcript_path=src_tp,
+        )
+        dst_tp = out_dir / rel / "transcript.jsonl"
+        self.assertTrue(dst_tp.is_file())
+
+        # Re-passing the persisted dst_tp itself must keep the file intact
+        orch._persist_run_artifacts(
+            safe_id,
+            raw_diff="diff2",
+            verify_log="ok",
+            stdout="{}",
+            stderr="",
+            transcript_path=dst_tp,
+        )
+        self.assertTrue(dst_tp.is_file())
+        self.assertIn("input_tokens", dst_tp.read_text(encoding="utf-8"))
+
+        # Re-running the same slot with transcript_path=None must remove stale transcript.jsonl
+        orch._persist_run_artifacts(
+            safe_id,
+            raw_diff="",
+            verify_log="fail",
+            stdout="",
+            stderr="cli missing",
+            transcript_path=None,
+        )
+        self.assertFalse(dst_tp.exists())
+        self.assertFalse(os.path.islink(dst_tp))
+
+        # Recreate and re-run with a symlinked transcript_path -> must reject & unlink stale artifact
+        orch._persist_run_artifacts(
+            safe_id,
+            raw_diff="diff",
+            verify_log="ok",
+            stdout="{}",
+            stderr="",
+            transcript_path=src_tp,
+        )
+        self.assertTrue(dst_tp.is_file())
+        sym_tp = self.tmp_dir / "sym_transcript.jsonl"
+        sym_tp.symlink_to(src_tp)
+        orch._persist_run_artifacts(
+            safe_id,
+            raw_diff="",
+            verify_log="fail",
+            stdout="",
+            stderr="bad link",
+            transcript_path=sym_tp,
+        )
+        self.assertFalse(dst_tp.exists())
+        self.assertFalse(os.path.islink(dst_tp))
+
 
 if __name__ == "__main__":
     unittest.main()

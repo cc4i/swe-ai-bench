@@ -277,10 +277,18 @@ class BenchmarkOrchestrator:
         (art_dir / "verify.log").write_text(verify_log, encoding="utf-8")
         (art_dir / "stdout.log").write_text(stdout, encoding="utf-8")
         (art_dir / "stderr.log").write_text(stderr, encoding="utf-8")
+        dst_tp = art_dir / "transcript.jsonl"
+        wrote_transcript = False
         if transcript_path is not None:
             src_tp = Path(transcript_path)
             if src_tp.is_file() and not os.path.islink(src_tp):
-                (art_dir / "transcript.jsonl").write_bytes(src_tp.read_bytes())
+                if os.path.islink(dst_tp):
+                    dst_tp.unlink()
+                if not dst_tp.exists() or src_tp.resolve() != dst_tp.resolve():
+                    dst_tp.write_bytes(src_tp.read_bytes())
+                wrote_transcript = True
+        if not wrote_transcript and (dst_tp.exists() or os.path.islink(dst_tp)):
+            dst_tp.unlink()
         return f"runs/{safe_run_id}"
 
     def _compute_baseline_for_task(self, task: TaskSpec) -> dict[str, Any] | None:
