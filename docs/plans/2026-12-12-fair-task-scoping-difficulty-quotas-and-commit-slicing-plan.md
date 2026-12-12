@@ -1,9 +1,10 @@
 ---
 slug: fair-task-scoping-difficulty-quotas-and-commit-slicing
 kind: plan
-status: approved
+status: shipped
 approved_by: @cc4i
 approved_on: 2026-12-12
+shipped: f7f18e5
 parent: docs/specs/2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-design.md
 ---
 
@@ -156,7 +157,7 @@ Every symbol, schema, signature, flag, constant, and test migration is settled b
 - [x] **Step 4.2**: Regenerate docs index if needed (`python3 .sdlc/scripts/generate_docs_index.py`), run full verification proof (`make verify`, `make eval`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`), and confirm `git status` is clean.
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 

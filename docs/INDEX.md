@@ -31,7 +31,7 @@ No design spec (`parent: none`).
 |---|---|---|---|
 | [2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-intent.md](intent/2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-intent.md) | intent | accepted | - |
 | [2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-design.md](specs/2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-design.md) | spec | approved | - |
-| [2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-plan.md](plans/2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-plan.md) | plan | approved | - |
+| [2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-plan.md](plans/2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-plan.md) | plan | shipped | f7f18e5 |
 
 ## prompt-quality-synthesis-and-readiness
 
