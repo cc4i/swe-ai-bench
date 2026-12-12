@@ -398,6 +398,89 @@ class TestIsolationAndAdaptersV16(unittest.TestCase):
                     0o600,
                 )
 
+    def test_darwin_keychains_symlink_safe_exit_and_symlink_source_rejection(self) -> None:
+        repo_dir = self.tmp_dir / "repo_kc"
+        repo_dir.mkdir()
+        base_sha = _init_repo(repo_dir)
+
+        fake_home = self.tmp_dir / "kc_home"
+        real_kc = fake_home / "Library" / "Keychains"
+        real_kc.mkdir(parents=True)
+        kc_file = real_kc / "login.keychain-db"
+        kc_file.write_text("secret-kc", encoding="utf-8")
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch("swe_ai_bench.sandbox.sys.platform", "darwin"):
+            with WorktreeSandbox(repo_dir, base_sha, isolation="full", isolate_global_config=True) as sb:
+                assert sb.isolated_home is not None
+                iso_lib = sb.isolated_home / "Library"
+                iso_kc = iso_lib / "Keychains"
+                self.assertTrue(iso_lib.is_dir())
+                self.assertEqual(stat.S_IMODE(iso_lib.stat().st_mode), 0o700)
+                self.assertTrue(iso_kc.is_symlink())
+                self.assertEqual(Path(os.readlink(iso_kc)), real_kc)
+                self.assertEqual((iso_kc / "login.keychain-db").read_text(encoding="utf-8"), "secret-kc")
+
+        # Host Keychains must survive sandbox __exit__ completely untouched
+        self.assertTrue(kc_file.is_file())
+        self.assertEqual(kc_file.read_text(encoding="utf-8"), "secret-kc")
+
+        # Symlinked source Library/Keychains must be rejected
+        outside_kc = self.tmp_dir / "outside_kc"
+        outside_kc.mkdir()
+        (outside_kc / "other.db").write_text("nope", encoding="utf-8")
+        shutil.rmtree(real_kc)
+        real_kc.symlink_to(outside_kc)
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch("swe_ai_bench.sandbox.sys.platform", "darwin"):
+            with WorktreeSandbox(repo_dir, base_sha, isolation="full", isolate_global_config=True) as sb:
+                assert sb.isolated_home is not None
+                self.assertFalse(os.path.lexists(sb.isolated_home / "Library" / "Keychains"))
+
+    def test_toolchain_cache_env_preservation_under_isolated_agy(self) -> None:
+        repo_dir = self.tmp_dir / "repo_tc"
+        repo_dir.mkdir()
+        base_sha = _init_repo(repo_dir)
+
+        fake_home = self.tmp_dir / "tc_home"
+        (fake_home / "go" / "pkg" / "mod").mkdir(parents=True)
+        (fake_home / "Library" / "Caches" / "go-build").mkdir(parents=True)
+        (fake_home / ".rustup").mkdir(parents=True)
+        outside_cargo = self.tmp_dir / "outside_cargo"
+        outside_cargo.mkdir()
+        (fake_home / ".cargo").symlink_to(outside_cargo)
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GOPATH", "GOMODCACHE", "GOCACHE", "CARGO_HOME", "RUSTUP_HOME")
+        }
+        clean_env["GOCACHE"] = "/preset/gocache"
+
+        with patch("pathlib.Path.home", return_value=fake_home), patch(
+            "swe_ai_bench.sandbox.sys.platform", "darwin"
+        ), patch.dict(os.environ, clean_env, clear=True):
+            with WorktreeSandbox(repo_dir, base_sha, isolation="full", isolate_global_config=True) as sb:
+                assert sb.isolated_home is not None
+                assert sb.isolated_brain_dir is not None
+                env_agy = sb.agent_env(base_env={"GOPATH": "/override/go"}, tool="antigravity")
+                self.assertEqual(env_agy["HOME"], str(sb.isolated_home))
+                self.assertEqual(env_agy["XDG_CONFIG_HOME"], str(sb.isolated_home / ".config"))
+                self.assertEqual(env_agy["ANTIGRAVITY_BRAIN_DIR"], str(sb.isolated_brain_dir))
+                # Explicit base_env & pre-existing os.environ are preserved
+                self.assertEqual(env_agy["GOPATH"], "/override/go")
+                self.assertNotIn("GOCACHE", env_agy)  # present in os.environ so not overwritten
+                # Missing in both env and os.environ -> populated from real_home non-symlink dirs
+                self.assertEqual(env_agy["GOMODCACHE"], str(fake_home / "go" / "pkg" / "mod"))
+                self.assertEqual(env_agy["RUSTUP_HOME"], str(fake_home / ".rustup"))
+                # Symlinked .cargo must NOT be populated
+                self.assertNotIn("CARGO_HOME", env_agy)
+
+                # With GOCACHE absent from os.environ too, darwin GOCACHE is populated
+                os.environ.pop("GOCACHE", None)
+                env_agy_2 = sb.agent_env(tool="agy")
+                self.assertEqual(env_agy_2["GOPATH"], str(fake_home / "go"))
+                self.assertEqual(env_agy_2["GOCACHE"], str(fake_home / "Library" / "Caches" / "go-build"))
+
 
 if __name__ == "__main__":
     unittest.main()

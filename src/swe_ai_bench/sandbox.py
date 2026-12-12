@@ -69,6 +69,19 @@ def _mkdir_0700(path_obj: Path) -> None:
     os.chmod(path_obj, 0o700)
 
 
+def _is_non_symlink_descendant_dir(root: Path, rel_parts: tuple[str, ...]) -> Path | None:
+    if not os.path.lexists(root) or os.path.islink(root) or not root.is_dir():
+        return None
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            return None
+    if os.path.lexists(cur) and not os.path.islink(cur) and cur.is_dir():
+        return cur
+    return None
+
+
 def _copy_allowlisted_regular_file(src_root: Path, rel_path: str, dst_root: Path) -> bool:
     """Copy a regular file from src_root/rel_path to dst_root/rel_path with 0o600 perms, rejecting symlinks."""
     if not rel_path or "\x00" in rel_path:
@@ -520,6 +533,7 @@ class WorktreeSandbox:
         self._isolated_brain_dir: Path | None = None
         self._isolated_codex_home: Path | None = None
         self._empty_mcp_config_path: Path | None = None
+        self._isolated_keychains_link: Path | None = None
 
     @property
     def isolated_home(self) -> Path | None:
@@ -567,6 +581,15 @@ class WorktreeSandbox:
         real_home = Path.home()
         for rel in _AGY_ALLOWLISTED_AUTH_FILES:
             _copy_allowlisted_regular_file(real_home, rel, iso_home)
+
+        if sys.platform == "darwin":
+            real_keychains = _is_non_symlink_descendant_dir(real_home, ("Library", "Keychains"))
+            if real_keychains is not None:
+                iso_lib = iso_home / "Library"
+                _mkdir_0700(iso_lib)
+                kc_link = iso_lib / "Keychains"
+                os.symlink(real_keychains, kc_link)
+                self._isolated_keychains_link = kc_link
 
         codex_env = os.environ.get("CODEX_HOME", "").strip()
         src_codex = Path(codex_env).expanduser() if codex_env else (real_home / ".codex")
@@ -796,6 +819,24 @@ class WorktreeSandbox:
                 env["XDG_CONFIG_HOME"] = str(self._isolated_home / ".config")
                 if self._isolated_brain_dir is not None:
                     env["ANTIGRAVITY_BRAIN_DIR"] = str(self._isolated_brain_dir)
+                real_home = Path.home()
+                go_cache_parts: tuple[str, ...] = (
+                    ("Library", "Caches", "go-build")
+                    if sys.platform == "darwin"
+                    else (".cache", "go-build")
+                )
+                toolchain_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+                    ("GOPATH", ("go",)),
+                    ("GOMODCACHE", ("go", "pkg", "mod")),
+                    ("GOCACHE", go_cache_parts),
+                    ("CARGO_HOME", (".cargo",)),
+                    ("RUSTUP_HOME", (".rustup",)),
+                )
+                for env_key, rel_parts in toolchain_specs:
+                    if env_key not in env and env_key not in os.environ:
+                        candidate = _is_non_symlink_descendant_dir(real_home, rel_parts)
+                        if candidate is not None:
+                            env[env_key] = str(candidate)
             elif tool_norm in ("codex", "codex-cli"):
                 if self._isolated_codex_home is not None:
                     env["CODEX_HOME"] = str(self._isolated_codex_home)
@@ -954,6 +995,9 @@ class WorktreeSandbox:
             self._provision_isolated_global()
             return self
         except Exception:
+            if self._isolated_keychains_link is not None:
+                self._isolated_keychains_link.unlink(missing_ok=True)
+                self._isolated_keychains_link = None
             if self._parent_tmp is not None and self._parent_tmp.exists():
                 shutil.rmtree(self._parent_tmp, ignore_errors=True)
             raise
@@ -1104,6 +1148,9 @@ class WorktreeSandbox:
         self.reap_processes()
         self._restore_parent_venv_editable_pths()
         if self._parent_tmp is not None:
+            if self._isolated_keychains_link is not None:
+                self._isolated_keychains_link.unlink(missing_ok=True)
+                self._isolated_keychains_link = None
             wt_venv = self.worktree_path / ".venv"
             if wt_venv.is_symlink():
                 wt_venv.unlink(missing_ok=True)
