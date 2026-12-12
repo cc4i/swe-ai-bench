@@ -965,17 +965,23 @@ class TestTelemetryV16(unittest.TestCase):
         # Rollout function_call_output denial is counted cleanly
         self.assertEqual(tel_cx_both["hook_denials"], 1)
 
-        # Codex rollout with ONLY token_count + stderr denial must still detect stderr denial
+        # Codex rollout with session_meta + turn_context + token_count + stderr denial must still detect stderr denial
         cx_rollout_only_tc = self.tmp_dir / "rollout-tc-only.jsonl"
         cx_rollout_only_tc.write_text(
-            json.dumps(
-                {
-                    "type": "event_msg",
-                    "payload": {
-                        "type": "token_count",
-                        "info": {"total_token_usage": {"input_tokens": 1000, "output_tokens": 50}},
-                    },
-                }
+            "\n".join(
+                [
+                    json.dumps({"type": "session_meta", "payload": {"id": "0194-abc", "cwd": "/wt"}}),
+                    json.dumps({"type": "turn_context", "payload": {}}),
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": {"total_token_usage": {"input_tokens": 1000, "output_tokens": 50}},
+                            },
+                        }
+                    ),
+                ]
             )
             + "\n",
             encoding="utf-8",
@@ -1038,15 +1044,21 @@ class TestTelemetryV16(unittest.TestCase):
 
         cl_sess_clean = self.tmp_dir / "claude-clean-session.jsonl"
         cl_sess_clean.write_text(
-            json.dumps(
-                {
-                    "type": "assistant",
-                    "message": {
-                        "id": "msg_h2",
-                        "usage": {"input_tokens": 500, "output_tokens": 40},
-                        "content": [],
-                    },
-                }
+            "\n".join(
+                [
+                    json.dumps({"type": "system", "subtype": "init"}),
+                    json.dumps({"type": "progress", "data": {}}),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {
+                                "id": "msg_h2",
+                                "usage": {"input_tokens": 500, "output_tokens": 40},
+                                "content": [],
+                            },
+                        }
+                    ),
+                ]
             )
             + "\n",
             encoding="utf-8",

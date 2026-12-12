@@ -1513,7 +1513,15 @@ def parse_agent_telemetry(
                                 errors_resolved += 1
                 continue
 
-            parsed_step_transcript = True
+            if (
+                "step_index" in t_obj
+                or t_type_raw in ("PLANNER_RESPONSE", "USER_INPUT", "GENERIC")
+                or (
+                    isinstance(t_obj.get("status"), str)
+                    and t_obj["status"].upper() in ("DONE", "ERROR", "CANCELED", "RUNNING")
+                )
+            ):
+                parsed_step_transcript = True
 
             if t_type_raw == "PLANNER_RESPONSE":
                 transcript_turns += 1
