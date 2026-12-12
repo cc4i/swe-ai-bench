@@ -149,10 +149,10 @@ Every symbol, schema, signature, flag, constant, and migration is settled below 
 - [x] **Step 4.2**: Regenerate `docs/INDEX.md` via `python3 .sdlc/scripts/generate_docs_index.py` and run full verification gates (`make verify`, `make eval`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, `python3 .sdlc/scripts/check_agents_md.py`, and `python3 .sdlc/scripts/agent_surfaces.py check` — all must exit 0).
 
 ### Execution Group 5: Archive Re-Scoring & Live `kais-v15` Benchmark Re-Run
-- [ ] **Step 5.1**: Run non-destructive `swe-ai-bench report --rescore` on `bench-results/kais-v15/results.jsonl` into gitignored `bench-results/kais-v15-rescored-v16/` and sensitivity run with `--estimate-unmeasured-cache-writes --cache-write-ttl 1h` into gitignored `bench-results/kais-v15-rescored-cw1h/`; verify `bench-results/kais-v15/results.jsonl` SHA-256 is unchanged and check `thinking_tokens`, `cache_read_tokens`, `cache_write_unmeasured`, `estimated_cache_write_tokens`, and `estimated_cost_usd` deltas.
-- [ ] **Step 5.2**: Run a 1-task auth smoke check (`TASK-001-358710a` in `bench-tasks/kais-v15` against target repo `../kais`) under `--isolate-global-config --sandbox-isolation full` into gitignored `bench-results/kais-v16-smoke/` to verify `agy` auth succeeds cleanly and initial context drops vs. `kais-v15`.
-- [ ] **Step 5.3**: Run the full 5-task x 3-config `kais-v15` matrix (`agy-opus-5.5-high`, `agy-gemini-4-neon-medium`, `agy-gemini-4-neon-high` across `TASK-001-358710a`..`TASK-005-0f24e75` against `../kais`) with `--isolate-global-config` into gitignored `bench-results/kais-v16-isolated/`.
-- [ ] **Step 5.4**: Produce a side-by-side comparison summary of `kais-v15` (original), `kais-v15-rescored-v16`, and `kais-v16-isolated` (Pass@1, verified-on-timeout, initial/peak context, thinking tokens, cache hit, CPRT, wall-clock latency, and tool mix) and verify `git status` remains clean of benchmark artifacts (`bench-results/` gitignored).
+- [x] **Step 5.1**: Run non-destructive `swe-ai-bench report --rescore` on `bench-results/kais-v15/results.jsonl` into gitignored `bench-results/kais-v15-rescored-v16/` and sensitivity run with `--estimate-unmeasured-cache-writes --cache-write-ttl 1h` into gitignored `bench-results/kais-v15-rescored-cw1h/`; verify `bench-results/kais-v15/results.jsonl` SHA-256 is unchanged and check `thinking_tokens`, `cache_read_tokens`, `cache_write_unmeasured`, `estimated_cache_write_tokens`, and `estimated_cost_usd` deltas.
+- [x] **Step 5.2**: Run a 1-task auth smoke check (`TASK-001-358710a` in `bench-tasks/kais-v15` against target repo `../kais`) under `--isolate-global-config --sandbox-isolation full` into gitignored `bench-results/kais-v16-smoke/` to verify `agy` auth succeeds cleanly and initial context drops vs. `kais-v15`.
+- [x] **Step 5.3**: Run the full 5-task x 3-config `kais-v15` matrix (`agy-opus-5.5-high`, `agy-gemini-4-neon-medium`, `agy-gemini-4-neon-high` across `TASK-001-358710a`..`TASK-005-0f24e75` against `../kais`) with `--isolate-global-config` into gitignored `bench-results/kais-v16-isolated/`.
+- [x] **Step 5.4**: Produce a side-by-side comparison summary of `kais-v15` (original), `kais-v15-rescored-v16`, and `kais-v16-isolated` (Pass@1, verified-on-timeout, initial/peak context, thinking tokens, cache hit, CPRT, wall-clock latency, and tool mix) and verify `git status` remains clean of benchmark artifacts (`bench-results/` gitignored).
 
 ### Execution Group 6: Ship (Stage 5, `pr-review` only)
 - [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
@@ -174,13 +174,13 @@ Every symbol, schema, signature, flag, constant, and migration is settled below 
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify` exits code `0` (docs chain, index, directives, agent surfaces, boundaries, feature map, syntax, Ruff/mypy, full unit/integration tests, diff-scoped TODO gate).
-- [ ] **Command**: `make eval` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_agents_md.py && python3 .sdlc/scripts/agent_surfaces.py check` exits code `0`.
-- [ ] **Unit & Integration Tests**: All new tests in `tests/test_telemetry_v16.py`, `tests/test_isolation_adapters_v16.py`, and `tests/test_rescore_and_diagnostics_v16.py` plus all existing suites (`tests/test_models_and_telemetry.py`, `tests/test_sandbox_and_miner.py`, `tests/test_runner_and_report.py`, `tests/test_matrix_hardening.py`, `tests/test_report_progressive_disclosure.py`, `tests/test_miner_representative.py`, `tests/test_prompt_quality.py`, `tests/test_prompt_refiner.py`) pass with zero skips or weakened invariants.
-- [ ] **Archive & Live Benchmark Proof**: Group 5 rescore (`bench-results/kais-v15-rescored-v16`, `bench-results/kais-v15-rescored-cw1h`) leaves `bench-results/kais-v15/results.jsonl` byte-identical, 1-task smoke check passes auth under `--isolate-global-config`, and full 5-task x 3-config `kais-v16-isolated` run completes with side-by-side comparison recorded.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO`, `FIXME`, placeholder stubs, or mocked production code paths.
+- [x] **Command**: `make verify` exits code `0` (docs chain, index, directives, agent surfaces, boundaries, feature map, syntax, Ruff/mypy, full unit/integration tests, diff-scoped TODO gate).
+- [x] **Command**: `make eval` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_agents_md.py && python3 .sdlc/scripts/agent_surfaces.py check` exits code `0`.
+- [x] **Unit & Integration Tests**: All new tests in `tests/test_telemetry_v16.py`, `tests/test_isolation_adapters_v16.py`, and `tests/test_rescore_and_diagnostics_v16.py` plus all existing suites (`tests/test_models_and_telemetry.py`, `tests/test_sandbox_and_miner.py`, `tests/test_runner_and_report.py`, `tests/test_matrix_hardening.py`, `tests/test_report_progressive_disclosure.py`, `tests/test_miner_representative.py`, `tests/test_prompt_quality.py`, `tests/test_prompt_refiner.py`) pass with zero skips or weakened invariants.
+- [x] **Archive & Live Benchmark Proof**: Group 5 rescore (`bench-results/kais-v15-rescored-v16`, `bench-results/kais-v15-rescored-cw1h`) leaves `bench-results/kais-v15/results.jsonl` byte-identical, 1-task smoke check passes auth under `--isolate-global-config`, and full 5-task x 3-config `kais-v16-isolated` run completes with side-by-side comparison recorded.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO`, `FIXME`, placeholder stubs, or mocked production code paths.
 
 ---
 
