@@ -1,7 +1,8 @@
 ---
 slug: telemetry-accounting-explicit-model-pricing-and-harness-fairness
 kind: plan
-status: in-progress
+status: shipped
+shipped: dcb7fd3
 approved_by: @cc4i
 approved_on: 2026-12-12
 approval_ref: "chat:@cc4i approve+finish-the-intent"
@@ -155,7 +156,7 @@ Every symbol, schema, signature, flag, constant, and migration is settled below 
 - [x] **Step 5.4**: Produce a side-by-side comparison summary of `kais-v15` (original), `kais-v15-rescored-v16`, and `kais-v16-isolated` (Pass@1, verified-on-timeout, initial/peak context, thinking tokens, cache hit, CPRT, wall-clock latency, and tool mix) and verify `git status` remains clean of benchmark artifacts (`bench-results/` gitignored).
 
 ### Execution Group 6: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 

@@ -71,4 +71,4 @@ No design spec (`parent: none`).
 |---|---|---|---|
 | [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-intent.md](intent/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-intent.md) | intent | accepted | - |
 | [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-design.md](specs/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-design.md) | spec | approved | - |
-| [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-plan.md](plans/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-plan.md) | plan | in-progress | - |
+| [2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-plan.md](plans/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-plan.md) | plan | shipped | dcb7fd3 |
