@@ -775,7 +775,10 @@ def _verify_single_secret_ready(
                 proj_policy = proj_iam.stdout
                 if project_policy_cache is not None:
                     project_policy_cache[0] = proj_policy
-            if not _policy_has_binding(proj_policy, member, "roles/aiplatform.user"):
+            if not (
+                _policy_has_binding(proj_policy, member, "roles/aiplatform.user")
+                or _policy_has_binding(proj_policy, member, "roles/aiplatform.admin")
+            ):
                 return (
                     False,
                     f"Cloud Build SA '{sa}' lacks roles/aiplatform.user in project '{cloud_project}' for vertex-adc mode.",
@@ -1145,6 +1148,7 @@ def build_worker_cloudbuild_config(
     harness_image: str,
     machine_type: str = DEFAULT_CLOUD_MACHINE_TYPE,
     secret_name: str | None = None,
+    cloud_service_account: str | None = None,
     test_cmd: list[str] | None = None,
     lint_cmd: list[str] | None = None,
     sandbox_isolation: str = "hooks",
@@ -1157,6 +1161,7 @@ def build_worker_cloudbuild_config(
     swp = validate_sweep_id(sweep_id)
     shd = validate_shard_id(shard_id)
     mtype = validate_cloud_machine_type(machine_type)
+    validated_sa = _validate_service_account(cloud_service_account)
 
     worker_args: list[str] = [
         "python3",
@@ -1198,6 +1203,8 @@ def build_worker_cloudbuild_config(
         },
         "timeout": f"{bounded_timeout}s",
     }
+    if validated_sa is not None:
+        payload["serviceAccount"] = f"projects/{proj}/serviceAccounts/{validated_sa}"
 
     if secret_name is not None:
         sec = validate_cloud_secret(secret_name)
@@ -1222,6 +1229,7 @@ def build_finalizer_cloudbuild_config(
     sweep_id: str,
     finalizer_image: str,
     dispatch_secret: str = DEFAULT_DISPATCH_SECRET,
+    cloud_service_account: str | None = None,
     poll_timeout_s: int = DEFAULT_POLL_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Build an E2_MEDIUM Finalizer Cloud Build config binding ONLY swe-ai-bench-gh-dispatch."""
@@ -1229,9 +1237,10 @@ def build_finalizer_cloudbuild_config(
     bkt = normalize_bucket_name(gcs_bucket)
     swp = validate_sweep_id(sweep_id)
     sec = validate_cloud_secret(dispatch_secret)
+    validated_sa = _validate_service_account(cloud_service_account)
     bounded_timeout = max(300, min(43500, int(poll_timeout_s) + 300))
 
-    return {
+    payload: dict[str, Any] = {
         "steps": [
             {
                 "name": finalizer_image,
@@ -1264,6 +1273,9 @@ def build_finalizer_cloudbuild_config(
         },
         "timeout": f"{bounded_timeout}s",
     }
+    if validated_sa is not None:
+        payload["serviceAccount"] = f"projects/{proj}/serviceAccounts/{validated_sa}"
+    return payload
 
 
 def _extract_cloud_build_id(stdout: str) -> str:
@@ -1327,6 +1339,36 @@ def _upload_to_gcs(local_path: Path, gcs_uri: str) -> None:
     res = _run_gcloud(["gcloud", "storage", "cp", str(local_path), gcs_uri], timeout=300)
     if res.returncode != 0:
         raise CloudRuntimeError(f"Failed to upload {local_path} to {gcs_uri}: {res.stderr.strip()}")
+
+
+def _upload_initial_queued_status(
+    *,
+    manifest: ShardManifest,
+    cloud_build_id: str,
+    gcs_bucket: str,
+    gcs_prefix: str,
+    stage_dir: Path,
+    filename: str,
+) -> None:
+    status = ShardStatus(
+        sweep_id=manifest.sweep_id,
+        shard_id=manifest.shard_id,
+        config_id=manifest.config_id,
+        harness=manifest.harness,
+        cloud_build_id=cloud_build_id,
+        state="QUEUED",
+        tasks_total=max(1, len(manifest.task_ids) * manifest.repeats),
+        tasks_completed=0,
+        tasks_passed=0,
+        harness_image=manifest.harness_image,
+        harness_version=None,
+        updated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        error=None,
+    )
+    validated = ShardStatus.from_dict(status.to_dict())
+    s_path = stage_dir / filename
+    s_path.write_text(json.dumps(validated.to_dict(), indent=2) + "\n", encoding="utf-8")
+    _upload_to_gcs(s_path, f"gs://{gcs_bucket}/{gcs_prefix}/status/{manifest.shard_id}.json")
 
 
 def _make_shard_id(prefix_parts: tuple[str, ...], idx: int) -> str:
@@ -1581,6 +1623,7 @@ def run_cloud_build(
                 harness_image=img_digest,
                 machine_type=mtype,
                 secret_name=sec_name,
+                cloud_service_account=cloud_service_account,
                 test_cmd=test_cmd,
                 lint_cmd=lint_cmd,
                 sandbox_isolation=sandbox_isolation,
@@ -1633,6 +1676,14 @@ def run_cloud_build(
                     work_dir=stage_dir,
                     filename=f"cb_worker_{idx}.yaml",
                 )
+                _upload_initial_queued_status(
+                    manifest=manifest,
+                    cloud_build_id=bid,
+                    gcs_bucket=bucket,
+                    gcs_prefix=gcs_prefix,
+                    stage_dir=stage_dir,
+                    filename=f"status_{idx}.json",
+                )
                 worker_build_ids.append(bid)
                 shard_ids.append(manifest.shard_id)
 
@@ -1670,6 +1721,7 @@ def run_cloud_build(
                 gcs_prefix=gcs_prefix,
                 sweep_id=resolved_sweep_id,
                 finalizer_image=shard_plans[0][0].harness_image,
+                cloud_service_account=cloud_service_account,
             )
             _submit_cloud_build_async(
                 cloud_project=proj,
@@ -1733,10 +1785,44 @@ def _compute_suite_hash(tasks: list[TaskSpec]) -> str:
     return h.hexdigest()[:32]
 
 
+def _build_minimal_prebake_context(
+    source_root: Path,
+    tmp_dir: Path,
+    target_dockerfile: Path | None,
+) -> tuple[Path, str | None]:
+    """Copy minimal build context (pyproject/README/LICENSE/src/docker) so prebake skips .git & bench-*."""
+    if not (source_root / "pyproject.toml").is_file() or not (source_root / "docker").is_dir():
+        return source_root, (str(target_dockerfile) if target_dockerfile is not None else None)
+
+    ctx_dir = tmp_dir / "ctx"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("pyproject.toml", "README.md", "LICENSE"):
+        src_file = source_root / fname
+        if src_file.is_file():
+            shutil.copy2(src_file, ctx_dir / fname)
+    for dname in ("src", "docker"):
+        src_dir = source_root / dname
+        if src_dir.is_dir():
+            shutil.copytree(
+                src_dir,
+                ctx_dir / dname,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                dirs_exist_ok=True,
+            )
+    overlay_rel: str | None = None
+    if target_dockerfile is not None:
+        docker_dir = ctx_dir / "docker"
+        docker_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target_dockerfile, docker_dir / "Dockerfile.target")
+        overlay_rel = "docker/Dockerfile.target"
+    return ctx_dir, overlay_rel
+
+
 def cloud_prebake(
     *,
     cloud_project: str,
     cloud_region: str = DEFAULT_CLOUD_REGION,
+    cloud_bucket: str | None = None,
     cloud_registry: str | None = None,
     harness: str = "all",
     target_dockerfile: Path | None = None,
@@ -1746,6 +1832,7 @@ def cloud_prebake(
 ) -> int:
     proj = validate_cloud_project(cloud_project)
     region = _validate_cloud_region(cloud_region)
+    norm_bucket = normalize_bucket_name(cloud_bucket) if cloud_bucket else None
     registry = (
         cloud_registry.strip().rstrip("/")
         if cloud_registry
@@ -1774,9 +1861,20 @@ def cloud_prebake(
     source_root = (repo_root or Path.cwd()).resolve()
     base_tag = image_tag or f"v{__version__}-base"
     base_image = f"{registry}/base:{base_tag}"
+    staging_args = (
+        [f"--gcs-source-staging-dir=gs://{norm_bucket}/prebake-staging"]
+        if norm_bucket is not None
+        else []
+    )
+    prebake_options = {
+        "machineType": DEFAULT_CLOUD_MACHINE_TYPE,
+        "logging": "CLOUD_LOGGING_ONLY",
+    }
 
     with tempfile.TemporaryDirectory(prefix="swe_prebake_") as tmp_str:
         tmp_dir = Path(tmp_str)
+        ctx_dir, overlay_rel = _build_minimal_prebake_context(source_root, tmp_dir, target_dockerfile)
+
         base_steps: list[dict[str, Any]] = [
             {
                 "name": "gcr.io/cloud-builders/docker",
@@ -1788,7 +1886,7 @@ def cloud_prebake(
             },
         ]
         effective_base = base_image
-        if target_dockerfile is not None:
+        if overlay_rel is not None:
             overlay_tag = image_tag or f"v{__version__}-overlay"
             effective_base = f"{registry}/base:{overlay_tag}-target"
             base_steps.extend(
@@ -1798,7 +1896,7 @@ def cloud_prebake(
                         "args": [
                             "build",
                             "-f",
-                            str(target_dockerfile),
+                            overlay_rel,
                             "--build-arg",
                             f"BASE_IMAGE={base_image}",
                             "-t",
@@ -1819,7 +1917,7 @@ def cloud_prebake(
                 {
                     "steps": base_steps,
                     "images": [effective_base],
-                    "options": {"logging": "CLOUD_LOGGING_ONLY"},
+                    "options": prebake_options,
                 }
             ),
             encoding="utf-8",
@@ -1833,9 +1931,10 @@ def cloud_prebake(
                 proj,
                 "--region",
                 region,
+                *staging_args,
                 "--config",
                 str(base_cfg_path),
-                str(source_root),
+                str(ctx_dir),
             ],
             timeout=1800,
         )
@@ -1845,17 +1944,36 @@ def cloud_prebake(
         for h in harnesses:
             h_tag = image_tag or f"v{__version__}-{h}"
             target_image = f"{registry}/harness-{h}:{h_tag}"
-            smoke_cmd = (
-                "test \"$(id -u)\" -eq 1000 && swe-ai-bench --version && "
-                + (
-                    "claude --version && /opt/litellm-venv/bin/litellm --help >/dev/null"
-                    if h == "claude"
-                    else (
-                        "codex --version && codex exec --help >/dev/null"
-                        if h == "codex"
-                        else "agy --version && agy --help >/dev/null"
-                    )
+            harness_check = (
+                "claude --version && /opt/litellm-venv/bin/litellm --help >/dev/null"
+                if h == "claude"
+                else (
+                    "codex --version && codex exec --help >/dev/null"
+                    if h == "codex"
+                    else "agy --version && agy --help >/dev/null"
                 )
+            )
+            smoke_cmd = (
+                "id -u | grep -qx 1000 && swe-ai-bench --version && "
+                "rg --version >/dev/null && fd --version >/dev/null && jq --version >/dev/null && "
+                "make --version >/dev/null && go version >/dev/null && uv --version >/dev/null && mise --version >/dev/null && "
+                + harness_check
+            )
+            cred_env_json = json.dumps(
+                {
+                    "schema_version": "1",
+                    "harness": h,
+                    "mode": "api-key",
+                    "env_vars": {"SMOKE_CRED_CHECK": "ok"},
+                    "files": [],
+                },
+                separators=(",", ":"),
+            )
+            cred_probe = (
+                "import os; "
+                "assert os.environ['HOME'] == '/dev/shm/swe-ai-bench-creds'; "
+                "assert 'SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON' not in os.environ; "
+                "assert os.environ.get('SMOKE_CRED_CHECK') == 'ok'"
             )
             h_cfg = {
                 "steps": [
@@ -1882,9 +2000,14 @@ def cloud_prebake(
                         "name": target_image,
                         "args": ["bash", "-ec", smoke_cmd],
                     },
+                    {
+                        "name": target_image,
+                        "env": [f"SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON={cred_env_json}"],
+                        "args": ["python3", "-c", cred_probe],
+                    },
                 ],
                 "images": [target_image],
-                "options": {"logging": "CLOUD_LOGGING_ONLY"},
+                "options": prebake_options,
             }
             h_cfg_path = tmp_dir / f"cb_{h}.yaml"
             h_cfg_path.write_text(render_cloudbuild_yaml(h_cfg), encoding="utf-8")
@@ -1897,9 +2020,10 @@ def cloud_prebake(
                     proj,
                     "--region",
                     region,
+                    *staging_args,
                     "--config",
                     str(h_cfg_path),
-                    str(source_root),
+                    str(ctx_dir),
                 ],
                 timeout=1800,
             )
@@ -2081,12 +2205,12 @@ def cloud_merge(
         runs_root = (out_dir / "runs").resolve()
         runs_root.mkdir(parents=True, exist_ok=True)
         art_prefix = f"gs://{bkt}/sweeps/{swp}/artifacts/"
-        art_ls = _run_gcloud(["gcloud", "storage", "ls", art_prefix], timeout=120)
+        art_ls = _run_gcloud(["gcloud", "storage", "ls", "-r", art_prefix], timeout=120)
         if art_ls.returncode == 0:
             expected_prefix = f"gs://{bkt}/sweeps/{swp}/artifacts/"
             for obj_uri in art_ls.stdout.splitlines():
                 obj_uri = obj_uri.strip()
-                if not obj_uri or obj_uri.endswith("/"):
+                if not obj_uri or obj_uri.endswith("/") or obj_uri.endswith(":"):
                     continue
                 if not obj_uri.startswith(expected_prefix):
                     continue
@@ -2367,6 +2491,7 @@ def cloud_leaderboard_run(
                     harness_image=img_digest,
                     machine_type=mtype,
                     secret_name=sec_name,
+                    cloud_service_account=cloud_service_account,
                     test_cmd=suite_test_cmd,
                     sandbox_isolation="hooks",
                     isolate_global_config=True,
@@ -2402,6 +2527,14 @@ def cloud_leaderboard_run(
                 work_dir=stage_dir,
                 filename=f"cb_lb_worker_{idx}.yaml",
             )
+            _upload_initial_queued_status(
+                manifest=manifest,
+                cloud_build_id=bid,
+                gcs_bucket=bucket,
+                gcs_prefix=gcs_prefix,
+                stage_dir=stage_dir,
+                filename=f"lb_status_{idx}.json",
+            )
             worker_build_ids.append(bid)
             shard_ids.append(manifest.shard_id)
 
@@ -2432,6 +2565,7 @@ def cloud_leaderboard_run(
             gcs_prefix=gcs_prefix,
             sweep_id=resolved_sweep_id,
             finalizer_image=shard_plans[0][0].harness_image,
+            cloud_service_account=cloud_service_account,
         )
         fin_build_id = _submit_cloud_build_async(
             cloud_project=proj,

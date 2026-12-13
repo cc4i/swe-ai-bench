@@ -1138,12 +1138,20 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     stderr="",
                 )
             if cmd[:3] == ["gcloud", "projects", "get-iam-policy"]:
-                # Include aiplatform.user only when test env enables it
+                # Include aiplatform.user or aiplatform.admin when test env enables it
                 bindings = []
-                if os.environ.get("TEST_HAS_AIPLATFORM_ROLE", "1") == "1":
+                role_mode = os.environ.get("TEST_HAS_AIPLATFORM_ROLE", "1")
+                if role_mode == "1":
                     bindings.append(
                         {
                             "role": "roles/aiplatform.user",
+                            "members": ["serviceAccount:1234567890@cloudbuild.gserviceaccount.com"],
+                        }
+                    )
+                elif role_mode == "admin":
+                    bindings.append(
+                        {
+                            "role": "roles/aiplatform.admin",
                             "members": ["serviceAccount:1234567890@cloudbuild.gserviceaccount.com"],
                         }
                     )
@@ -1277,6 +1285,11 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                 },
             )
             with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "1"}):
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
+                    0,
+                )
+            with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "admin"}):
                 self.assertEqual(
                     cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
                     0,
@@ -1450,6 +1463,22 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         self.assertEqual(step0["args"][:3], ["python3", "-m", "swe_ai_bench.cloud_worker"])
         self.assertIn("--shard-id", step0["args"])
         self.assertIn("--isolate-global-config", step0["args"])
+        self.assertNotIn("serviceAccount", worker_cfg)
+
+        sa_worker_cfg = build_worker_cloudbuild_config(
+            cloud_project="demo-proj-1",
+            gcs_bucket="demo-bench-bucket",
+            gcs_prefix="sweeps/sweep_20261213_01",
+            sweep_id="sweep_20261213_01",
+            shard_id="claude:opus-5.5:s0",
+            harness="claude",
+            harness_image="us-central1-docker.pkg.dev/demo-proj-1/swe-ai-bench/harness-claude@sha256:" + ("a" * 64),
+            cloud_service_account="custom-cb@demo-proj-1.iam.gserviceaccount.com",
+        )
+        self.assertEqual(
+            sa_worker_cfg["serviceAccount"],
+            "projects/demo-proj-1/serviceAccounts/custom-cb@demo-proj-1.iam.gserviceaccount.com",
+        )
 
         # Custom harness without cloud_secret omits availableSecrets
         custom_cfg = build_worker_cloudbuild_config(
@@ -1487,6 +1516,20 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         self.assertEqual(
             fin_cfg["steps"][0]["args"][:3],
             ["python3", "-m", "swe_ai_bench.cloud_finalizer"],
+        )
+        self.assertNotIn("serviceAccount", fin_cfg)
+
+        sa_fin_cfg = build_finalizer_cloudbuild_config(
+            cloud_project="demo-proj-1",
+            gcs_bucket="demo-bench-bucket",
+            gcs_prefix="sweeps/sweep_20261213_01",
+            sweep_id="sweep_20261213_01",
+            finalizer_image="us-central1-docker.pkg.dev/demo-proj-1/swe-ai-bench/harness-claude@sha256:" + ("a" * 64),
+            cloud_service_account="custom-cb@demo-proj-1.iam.gserviceaccount.com",
+        )
+        self.assertEqual(
+            sa_fin_cfg["serviceAccount"],
+            "projects/demo-proj-1/serviceAccounts/custom-cb@demo-proj-1.iam.gserviceaccount.com",
         )
 
     def test_build_truncated_git_bundle_anti_contamination_and_tag_ancestry(self) -> None:
@@ -1819,6 +1862,13 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         submit_cmds = [c for c in live_calls if c[:3] == ["gcloud", "builds", "submit"]]
         self.assertEqual(len(submit_cmds), 3)
         self.assertTrue(any(k.endswith("/inputs/finalizer.json") for k in uploaded_files))
+        queued_statuses = [
+            json.loads(v.decode("utf-8"))
+            for k, v in uploaded_files.items()
+            if "/status/" in k and k.endswith(".json")
+        ]
+        self.assertEqual(len(queued_statuses), 2)
+        self.assertTrue(all(st["state"] == "QUEUED" and st["cloud_build_id"] for st in queued_statuses))
 
         # 5. --cloud-wait polls cloud_status and runs cloud_merge automatically
         with (
@@ -1862,14 +1912,20 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
             RunMeta,
         )
 
-        # 1. cloud prebake --target-dockerfile --image-tag java21
+        # 1. cloud prebake --cloud-bucket --target-dockerfile --image-tag java21
         overlay_df = self.tmp_dir / "bench.Dockerfile"
         overlay_df.write_text("ARG BASE_IMAGE=swe-ai-bench-base:latest\nFROM ${BASE_IMAGE}\nRUN true\n", encoding="utf-8")
         prebake_calls: list[list[str]] = []
+        prebake_cfgs: list[str] = []
+        staged_ctx_entries: list[set[str]] = []
 
         def fake_prebake_gcloud(cmd: list[str], **kwargs):
             prebake_calls.append(list(cmd))
             if cmd[:3] == ["gcloud", "builds", "submit"]:
+                cfg_idx = cmd.index("--config") + 1
+                prebake_cfgs.append(Path(cmd[cfg_idx]).read_text(encoding="utf-8"))
+                src_dir = Path(cmd[-1])
+                staged_ctx_entries.append({p.name for p in src_dir.iterdir()})
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "pb-1"}), stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -1880,6 +1936,8 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     "prebake",
                     "--cloud-project",
                     "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
                     "--harness",
                     "all",
                     "--target-dockerfile",
@@ -1890,8 +1948,26 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc, 0)
-        self.assertTrue(any(c[:3] == ["gcloud", "builds", "submit"] for c in prebake_calls))
+        submits = [c for c in prebake_calls if c[:3] == ["gcloud", "builds", "submit"]]
+        self.assertEqual(len(submits), 4)
+        self.assertTrue(all("--gcs-source-staging-dir=gs://demo-bkt-1/prebake-staging" in c for c in submits))
         self.assertFalse(any(c[:4] == ["gcloud", "artifacts", "docker", "tags"] for c in prebake_calls))
+        for ctx_names in staged_ctx_entries:
+            self.assertIn("pyproject.toml", ctx_names)
+            self.assertIn("src", ctx_names)
+            self.assertIn("docker", ctx_names)
+            self.assertNotIn(".git", ctx_names)
+            self.assertNotIn("bench-results", ctx_names)
+        for cfg_txt in prebake_cfgs:
+            self.assertIn('"E2_HIGHCPU_8"', cfg_txt)
+        harness_cfgs_txt = "\n".join(prebake_cfgs[1:])
+        self.assertIn("id -u | grep -qx 1000", harness_cfgs_txt)
+        self.assertNotIn("$(id -u)", harness_cfgs_txt)
+        for tool_bin in ("rg --version", "fd --version", "jq --version", "make --version", "go version", "uv --version", "mise --version"):
+            self.assertIn(tool_bin, harness_cfgs_txt)
+        self.assertIn("SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON", harness_cfgs_txt)
+        self.assertIn("/dev/shm/swe-ai-bench-creds", harness_cfgs_txt)
+        self.assertIn("SMOKE_CRED_CHECK", harness_cfgs_txt)
 
         # 2. cloud status --shard requires --cloud-project (exit 2)
         self.assertEqual(
@@ -1978,8 +2054,11 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         remote_rec_1 = _make_rec("TASK-001", "claude:m1", "claude")
         remote_rec_dup = _make_rec("TASK-001", "claude:m1", "claude")
 
+        merge_calls: list[list[str]] = []
+
         def fake_merge_gcloud(cmd: list[str], **kwargs):
-            if cmd[:3] == ["gcloud", "storage", "ls"] and "/results/" in cmd[3]:
+            merge_calls.append(list(cmd))
+            if cmd[:3] == ["gcloud", "storage", "ls"] and "/results/" in cmd[-1]:
                 return subprocess.CompletedProcess(
                     cmd,
                     0,
@@ -1989,11 +2068,16 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     ),
                     stderr="",
                 )
-            if cmd[:3] == ["gcloud", "storage", "ls"] and "/artifacts/" in cmd[3]:
+            if cmd[:4] == ["gcloud", "storage", "ls", "-r"] and "/artifacts/" in cmd[4]:
                 return subprocess.CompletedProcess(
                     cmd,
                     0,
-                    stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/artifacts/shard-0/run-1/stdout.log\n",
+                    stdout=(
+                        "gs://demo-bkt-1/sweeps/sweep_20261213_01/artifacts/:\n"
+                        "gs://demo-bkt-1/sweeps/sweep_20261213_01/artifacts/shard-0/run-1/:\n"
+                        "\n"
+                        "gs://demo-bkt-1/sweeps/sweep_20261213_01/artifacts/shard-0/run-1/stdout.log\n"
+                    ),
                     stderr="",
                 )
             if cmd[:3] == ["gcloud", "storage", "cp"]:
@@ -2023,6 +2107,7 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc, 0)
+        self.assertTrue(any(c[:4] == ["gcloud", "storage", "ls", "-r"] for c in merge_calls))
         self.assertTrue((merge_out / "report.md").is_file())
         self.assertTrue((merge_out / "report.html").is_file())
         merged_lines = [ln for ln in (merge_out / "results.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -2031,7 +2116,7 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
 
         # Path traversal in GCS artifact object name must be rejected
         def fake_traversal_gcloud(cmd: list[str], **kwargs):
-            if cmd[:3] == ["gcloud", "storage", "ls"] and "/artifacts/" in cmd[3]:
+            if cmd[:4] == ["gcloud", "storage", "ls", "-r"] and "/artifacts/" in cmd[4]:
                 return subprocess.CompletedProcess(
                     cmd,
                     0,
@@ -2174,6 +2259,13 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         ]
         self.assertEqual(len(shard_manifests), 4)
         self.assertTrue(any(m.litellm_config_rel == "inputs/litellm-models.yaml" for m in shard_manifests))
+        lb_queued = [
+            json.loads(v.decode("utf-8"))
+            for k, v in lb_uploads.items()
+            if "/status/" in k and k.endswith(".json")
+        ]
+        self.assertEqual(len(lb_queued), 4)
+        self.assertTrue(all(st["state"] == "QUEUED" and st["cloud_build_id"] for st in lb_queued))
 
 
 

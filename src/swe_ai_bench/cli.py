@@ -820,6 +820,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_prebake = cloud_sub.add_parser("prebake", help="Build and smoke-verify harness images on Google Cloud Build")
     p_prebake.add_argument("--cloud-project", required=True, help="GCP project ID")
     p_prebake.add_argument("--cloud-region", default=DEFAULT_CLOUD_REGION, help="GCP region")
+    p_prebake.add_argument(
+        "--cloud-bucket",
+        default=None,
+        help="Optional GCS bucket for Cloud Build source staging under prebake-staging/",
+    )
     p_prebake.add_argument("--cloud-registry", default=None, help="Artifact Registry base URI")
     p_prebake.add_argument("--harness", default="all", help="Harness to prebake (claude, codex, agy, or all)")
     p_prebake.add_argument("--target-dockerfile", type=Path, default=None, help="Optional overlay Dockerfile layering FROM ${BASE_IMAGE}")
@@ -1387,6 +1392,7 @@ def main(argv: list[str] | None = None) -> int:
                 return cloud_prebake(
                     cloud_project=args.cloud_project,
                     cloud_region=args.cloud_region,
+                    cloud_bucket=args.cloud_bucket,
                     cloud_registry=args.cloud_registry,
                     harness=args.harness,
                     target_dockerfile=args.target_dockerfile,
