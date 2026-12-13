@@ -30,9 +30,24 @@ from swe_ai_bench.runner import BenchmarkOrchestrator, HARNESS_SCHEMA_VERSION
 
 
 def _git(cwd: Path, *args: str) -> str:
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        }
+    }
     res = subprocess.run(
         ["git", *args],
         cwd=cwd,
+        env=clean_env,
         check=True,
         capture_output=True,
         text=True,

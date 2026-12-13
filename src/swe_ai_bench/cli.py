@@ -10,6 +10,28 @@ import re
 import shlex
 import sys
 
+from swe_ai_bench import __version__
+from swe_ai_bench.cloud import (
+    DEFAULT_CLOUD_MACHINE_TYPE,
+    DEFAULT_CLOUD_MAX_PARALLEL,
+    DEFAULT_CLOUD_REGION,
+    DEFAULT_SECRET_PREFIX,
+    CloudRuntimeError,
+    CloudValidationError,
+    cloud_auth_check,
+    cloud_auth_revoke,
+    cloud_auth_set,
+    cloud_leaderboard_run,
+    cloud_merge,
+    cloud_prebake,
+    cloud_status,
+    run_cloud_build,
+)
+from swe_ai_bench.cloud_schemas import (
+    SchemaValidationError,
+    validate_cloud_machine_type,
+    validate_cloud_secret,
+)
 from swe_ai_bench.miner import (
     DEFAULT_SLICE_MODEL,
     DEFAULT_SLICE_TOOL,
@@ -58,6 +80,9 @@ _ALLOWED_MATRIX_KEYS = frozenset(
         "env",
         "timeout_seconds",
         "pricing",
+        "image",
+        "machine_type",
+        "cloud_secret",
     }
 )
 _ALLOWED_PRICING_KEYS = frozenset(
@@ -251,6 +276,39 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
         else:
             env_map = {}
 
+        image_val: str | None = None
+        if "image" in item and item["image"] is not None:
+            raw_img = item["image"]
+            if (
+                not isinstance(raw_img, str)
+                or not raw_img.strip()
+                or len(raw_img.strip()) > 256
+                or any(ch.isspace() for ch in raw_img.strip())
+                or "\x00" in raw_img
+            ):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'image' (must be 1..256 non-whitespace chars)."
+                )
+            image_val = raw_img.strip()
+
+        machine_type_val: str | None = None
+        if "machine_type" in item and item["machine_type"] is not None:
+            raw_mt = item["machine_type"]
+            if not isinstance(raw_mt, str):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'machine_type' (must be a string)."
+                )
+            machine_type_val = validate_cloud_machine_type(raw_mt)
+
+        cloud_secret_val: str | None = None
+        if "cloud_secret" in item and item["cloud_secret"] is not None:
+            raw_sec = item["cloud_secret"]
+            if not isinstance(raw_sec, str):
+                raise ValueError(
+                    f"Matrix entry #{idx} in {matrix_path} has invalid 'cloud_secret' (must be a string)."
+                )
+            cloud_secret_val = validate_cloud_secret(raw_sec)
+
         entry = MatrixEntry(
             tool=tool.strip(),
             model=model.strip(),
@@ -262,6 +320,9 @@ def _load_matrix_file(matrix_path: Path | None) -> list[MatrixEntry]:
             argv=argv_tuple,
             timeout_seconds=timeout_seconds,
             pricing=pricing_override,
+            image=image_val,
+            machine_type=machine_type_val,
+            cloud_secret=cloud_secret_val,
         )
         if entry.config_id in seen_config_ids:
             raise ValueError(
@@ -286,6 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swe-ai-bench",
         description="Universal Automated SWE AI Benchmark Harness (Model-vs-Model & Cross-Tool)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"swe-ai-bench v{__version__}",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -495,6 +561,77 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Isolate workstation-global skills, rules, plugins, hooks, and MCP configs while retaining allowlisted auth",
     )
+    p_run.add_argument(
+        "--backend",
+        choices=("local", "cloud-build"),
+        default="local",
+        help="Execution backend: local (default) or cloud-build",
+    )
+    p_run.add_argument("--cloud-project", default=None, help="GCP project ID for Cloud Build backend")
+    p_run.add_argument(
+        "--cloud-region",
+        default=DEFAULT_CLOUD_REGION,
+        help=f"GCP region for Cloud Build / Artifact Registry (default: {DEFAULT_CLOUD_REGION})",
+    )
+    p_run.add_argument("--cloud-bucket", default=None, help="GCS bucket for Cloud Build sweep staging")
+    p_run.add_argument("--cloud-registry", default=None, help="Optional Artifact Registry base URI")
+    p_run.add_argument("--cloud-service-account", default=None, help="Optional Cloud Build service account email")
+    p_run.add_argument(
+        "--cloud-machine-type",
+        default=DEFAULT_CLOUD_MACHINE_TYPE,
+        help=f"Cloud Build VM machine type (default: {DEFAULT_CLOUD_MACHINE_TYPE})",
+    )
+    p_run.add_argument(
+        "--cloud-max-parallel",
+        type=int,
+        default=DEFAULT_CLOUD_MAX_PARALLEL,
+        help=f"Maximum parallel Cloud Build worker shards (1..50, default: {DEFAULT_CLOUD_MAX_PARALLEL})",
+    )
+    p_run.add_argument(
+        "--cloud-secret-prefix",
+        default=DEFAULT_SECRET_PREFIX,
+        help=f"Secret Manager prefix for per-harness secrets (default: {DEFAULT_SECRET_PREFIX})",
+    )
+    p_run.add_argument("--cloud-base-image", default=None, help="Optional full Artifact Registry image URI override")
+    p_run.add_argument("--cloud-image-tag", default=None, help="Optional Artifact Registry tag across canonical harnesses")
+    p_run.add_argument(
+        "--cloud-finalize-dispatch",
+        default=None,
+        help="Optional GitHub OWNER/REPO to queue an E2_MEDIUM Finalizer dispatching leaderboard-ready",
+    )
+    p_run.add_argument(
+        "--cloud-hybrid-local",
+        action="append",
+        default=[],
+        help="Repeatable harness/tool name to execute locally via IsolatedGlobalAgentEnv alongside Cloud Build shards",
+    )
+    p_run.add_argument(
+        "--cloud-artifacts",
+        choices=("full", "minimal"),
+        default="full",
+        help="Cloud Build GCS artifact upload mode: full (default) or minimal",
+    )
+    p_run.add_argument(
+        "--cloud-dry-run",
+        action="store_true",
+        default=False,
+        help="Validate inputs, resolve image digests, build truncated bundle locally, and print plan without uploading/submitting",
+    )
+    wait_grp = p_run.add_mutually_exclusive_group()
+    wait_grp.add_argument(
+        "--cloud-wait",
+        dest="cloud_wait",
+        action="store_true",
+        default=False,
+        help="Poll Cloud Build status and auto-run cloud merge when all shards complete",
+    )
+    wait_grp.add_argument(
+        "--cloud-no-wait",
+        dest="cloud_wait",
+        action="store_false",
+        help="Submit Cloud Build shards asynchronously and exit immediately (default)",
+    )
+    p_run.add_argument("--sweep-id", default=None, help="Optional explicit sweep ID (^[a-z0-9_-]{8,64}$)")
 
     # 4. report
     p_rep = sub.add_parser("report", help="Regenerate Markdown & HTML reports from results.jsonl")
@@ -646,6 +783,92 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--verify-timeout", type=int, default=120, help="Per-check verification timeout in seconds (1..3600)")
     p_slice.add_argument("--dry-run", action="store_true", default=False, help="Validate commit and config without calling slicer or writing files")
     p_slice.add_argument("--overwrite", action="store_true", default=False, help="Overwrite previously sliced folders for this parent commit")
+
+    # 8. cloud
+    p_cloud = sub.add_parser("cloud", help="Manage Cloud Build credentials, prebaked images, sweeps, and merges")
+    cloud_sub = p_cloud.add_subparsers(dest="cloud_command", required=True)
+
+    # 8a. cloud auth
+    p_auth = cloud_sub.add_parser("auth", help="Manage per-harness Secret Manager credentials")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+
+    p_auth_set = auth_sub.add_parser("set", help="Store a CredentialEnvelope in Secret Manager")
+    p_auth_set.add_argument("harness", help="Target harness (claude, codex, agy, or custom)")
+    p_auth_set.add_argument("--mode", required=True, help="Credential mode: api-key, oauth-token, auth-bundle, vertex-adc, litellm")
+    p_auth_set.add_argument("--from-env", action="append", default=[], help="Environment variable name to read secret from")
+    p_auth_set.add_argument("--from-file", type=Path, action="append", default=[], help="Regular non-symlink credential file path")
+    p_auth_set.add_argument("--from-home", action="store_true", default=False, help="Collect allowlisted auth files from $HOME")
+    p_auth_set.add_argument("--stdin", action="store_true", default=False, help="Read credential payload from stdin")
+    p_auth_set.add_argument("--vertex-region", default="global", help="Vertex AI region for vertex-adc mode (default: global)")
+    p_auth_set.add_argument("--cloud-project", required=True, help="GCP project ID")
+    p_auth_set.add_argument("--cloud-service-account", default=None, help="Optional Cloud Build service account email")
+    p_auth_set.add_argument("--secret-name", default=None, help="Optional Secret Manager secret name override")
+
+    p_auth_chk = auth_sub.add_parser("check", help="Verify Secret Manager secrets and Cloud Build SA IAM bindings")
+    p_auth_chk.add_argument("--harness", default="all", help="Harness to check (claude, codex, agy, or all)")
+    p_auth_chk.add_argument("--cloud-project", required=True, help="GCP project ID")
+    p_auth_chk.add_argument("--cloud-service-account", default=None, help="Optional Cloud Build service account email")
+    p_auth_chk.add_argument("--secret-prefix", default=DEFAULT_SECRET_PREFIX, help="Secret Manager name prefix")
+    p_auth_chk.add_argument("--secret-name", default=None, help="Optional Secret Manager secret name override")
+
+    p_auth_rev = auth_sub.add_parser("revoke", help="Destroy Secret Manager credential versions for a harness")
+    p_auth_rev.add_argument("harness", help="Target harness (claude, codex, agy, or custom)")
+    p_auth_rev.add_argument("--cloud-project", required=True, help="GCP project ID")
+    p_auth_rev.add_argument("--secret-name", default=None, help="Optional Secret Manager secret name override")
+
+    # 8b. cloud prebake
+    p_prebake = cloud_sub.add_parser("prebake", help="Build and smoke-verify harness images on Google Cloud Build")
+    p_prebake.add_argument("--cloud-project", required=True, help="GCP project ID")
+    p_prebake.add_argument("--cloud-region", default=DEFAULT_CLOUD_REGION, help="GCP region")
+    p_prebake.add_argument(
+        "--cloud-bucket",
+        default=None,
+        help="Optional GCS bucket for Cloud Build source staging under prebake-staging/",
+    )
+    p_prebake.add_argument("--cloud-registry", default=None, help="Artifact Registry base URI")
+    p_prebake.add_argument("--harness", default="all", help="Harness to prebake (claude, codex, agy, or all)")
+    p_prebake.add_argument("--target-dockerfile", type=Path, default=None, help="Optional overlay Dockerfile layering FROM ${BASE_IMAGE}")
+    p_prebake.add_argument("--image-tag", default=None, help="Optional custom image tag (e.g. java21)")
+    promo_grp = p_prebake.add_mutually_exclusive_group()
+    promo_grp.add_argument("--promote-latest", dest="promote_latest", action="store_true", default=None, help="Promote built image to :latest after smoke passes")
+    promo_grp.add_argument("--no-promote-latest", dest="promote_latest", action="store_false", help="Do not advance :latest tag")
+
+    # 8c. cloud status
+    p_cstatus = cloud_sub.add_parser("status", help="Inspect ShardStatus progress and optional Cloud Build logs")
+    p_cstatus.add_argument("--sweep-id", required=True, help="Sweep ID")
+    p_cstatus.add_argument("--cloud-bucket", required=True, help="GCS bucket")
+    p_cstatus.add_argument("--shard", default=None, help="Optional shard ID to stream logs for (requires --cloud-project)")
+    p_cstatus.add_argument("--cloud-project", default=None, help="GCP project ID (required when --shard is passed)")
+    p_cstatus.add_argument("--cloud-region", default=DEFAULT_CLOUD_REGION, help="GCP region")
+    p_cstatus.add_argument("--follow", action="store_true", default=False, help="Poll until shards reach terminal state or stream shard log")
+    p_cstatus.add_argument("--poll-seconds", type=int, default=10, help="Polling interval seconds (default: 10)")
+
+    # 8d. cloud merge
+    p_cmerge = cloud_sub.add_parser("merge", help="Download deduplicated shard results and generate reports")
+    p_cmerge.add_argument("--sweep-id", required=True, help="Sweep ID")
+    p_cmerge.add_argument("--cloud-bucket", required=True, help="GCS bucket")
+    p_cmerge.add_argument("--output-dir", type=Path, required=True, help="Local output directory for results and reports")
+    p_cmerge.add_argument("--tasks-dir", type=Path, default=None, help="Optional tasks directory for meta.json enrichment")
+    p_cmerge.add_argument("--include-artifacts", action="store_true", default=False, help="Download forensic run artifacts into <output-dir>/runs/")
+
+    # 8e. cloud leaderboard-run
+    p_lb = cloud_sub.add_parser("leaderboard-run", help="Package multi-suite benchmarks and submit async Cloud Build shards + Finalizer")
+    p_lb.add_argument("--suite-manifest", type=Path, required=True, help="Path to suites.json manifest")
+    p_lb.add_argument("--matrix", type=Path, required=True, help="Path to leaderboard matrix JSON")
+    p_lb.add_argument("--cloud-project", required=True, help="GCP project ID")
+    p_lb.add_argument("--cloud-bucket", required=True, help="GCS bucket")
+    p_lb.add_argument("--cloud-region", default=DEFAULT_CLOUD_REGION, help="GCP region")
+    p_lb.add_argument("--cloud-registry", default=None, help="Artifact Registry base URI")
+    p_lb.add_argument("--cloud-service-account", default=None, help="Optional Cloud Build service account email")
+    p_lb.add_argument("--cloud-image-tag", default=None, help="Optional Artifact Registry tag override")
+    p_lb.add_argument("--cloud-machine-type", default=DEFAULT_CLOUD_MACHINE_TYPE, help="Cloud Build VM machine type")
+    p_lb.add_argument("--cloud-max-parallel", type=int, default=DEFAULT_CLOUD_MAX_PARALLEL, help="Max parallel Cloud Build worker shards (1..50)")
+    p_lb.add_argument("--cloud-secret-prefix", default=DEFAULT_SECRET_PREFIX, help="Secret Manager prefix")
+    p_lb.add_argument("--trigger-reason", default="manual", help="Trigger reason: cli_upgrade, model_config_change, release, manual")
+    p_lb.add_argument("--cloud-finalize-dispatch", default=None, help="GitHub OWNER/REPO for Finalizer repository_dispatch")
+    p_lb.add_argument("--litellm-config", type=Path, default=None, help="Optional LiteLLM models YAML to upload to inputs/litellm-models.yaml")
+    p_lb.add_argument("--sweep-id", default=None, help="Optional explicit sweep ID")
+    p_lb.add_argument("--cloud-dry-run", action="store_true", default=False, help="Validate and stage locally without uploading or submitting")
 
     return parser
 
@@ -954,6 +1177,48 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Error: {readiness_msg}", file=sys.stderr)
                 return 2
             print(f"[Warning] {readiness_msg}", file=sys.stderr)
+
+        if args.backend == "cloud-build":
+            try:
+                return run_cloud_build(
+                    repo_path=args.repo,
+                    tasks_dir=args.tasks_dir,
+                    tasks=tasks,
+                    matrix=matrix,
+                    output_dir=args.output_dir,
+                    test_cmd=test_cmd,
+                    lint_cmd=lint_cmd,
+                    timeout_seconds=args.timeout,
+                    repeats=args.repeats,
+                    concurrency=args.concurrency,
+                    pricing_overrides=pricing_overrides,
+                    sandbox_isolation=args.sandbox_isolation,
+                    strict_tasks=args.strict_tasks,
+                    isolate_global_config=args.isolate_global_config,
+                    cloud_project=args.cloud_project,
+                    cloud_region=args.cloud_region,
+                    cloud_bucket=args.cloud_bucket,
+                    cloud_registry=args.cloud_registry,
+                    cloud_service_account=args.cloud_service_account,
+                    cloud_machine_type=args.cloud_machine_type,
+                    cloud_max_parallel=args.cloud_max_parallel,
+                    cloud_secret_prefix=args.cloud_secret_prefix,
+                    cloud_base_image=args.cloud_base_image,
+                    cloud_image_tag=args.cloud_image_tag,
+                    cloud_finalize_dispatch=args.cloud_finalize_dispatch,
+                    cloud_hybrid_local=list(args.cloud_hybrid_local),
+                    cloud_artifacts=args.cloud_artifacts,
+                    cloud_dry_run=args.cloud_dry_run,
+                    cloud_wait=args.cloud_wait,
+                    sweep_id=args.sweep_id,
+                )
+            except (CloudValidationError, SchemaValidationError, FileNotFoundError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            except CloudRuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+
         try:
             orchestrator = BenchmarkOrchestrator(
                 repo_path=args.repo,
@@ -1092,6 +1357,92 @@ def main(argv: list[str] | None = None) -> int:
         if not summary.slices:
             return 1
         return 0
+
+    if args.subcommand == "cloud":
+        try:
+            if args.cloud_command == "auth":
+                if args.auth_command == "set":
+                    return cloud_auth_set(
+                        harness=args.harness,
+                        mode=args.mode,
+                        cloud_project=args.cloud_project,
+                        from_env=list(args.from_env),
+                        from_file=list(args.from_file),
+                        from_home=args.from_home,
+                        use_stdin=args.stdin,
+                        vertex_region=args.vertex_region,
+                        cloud_service_account=args.cloud_service_account,
+                        secret_name=args.secret_name,
+                    )
+                if args.auth_command == "check":
+                    return cloud_auth_check(
+                        harness=args.harness,
+                        cloud_project=args.cloud_project,
+                        cloud_service_account=args.cloud_service_account,
+                        secret_prefix=args.secret_prefix,
+                        secret_name=args.secret_name,
+                    )
+                if args.auth_command == "revoke":
+                    return cloud_auth_revoke(
+                        harness=args.harness,
+                        cloud_project=args.cloud_project,
+                        secret_name=args.secret_name,
+                    )
+            if args.cloud_command == "prebake":
+                return cloud_prebake(
+                    cloud_project=args.cloud_project,
+                    cloud_region=args.cloud_region,
+                    cloud_bucket=args.cloud_bucket,
+                    cloud_registry=args.cloud_registry,
+                    harness=args.harness,
+                    target_dockerfile=args.target_dockerfile,
+                    image_tag=args.image_tag,
+                    promote_latest=args.promote_latest,
+                )
+            if args.cloud_command == "status":
+                return cloud_status(
+                    sweep_id=args.sweep_id,
+                    cloud_bucket=args.cloud_bucket,
+                    shard=args.shard,
+                    cloud_project=args.cloud_project,
+                    cloud_region=args.cloud_region,
+                    follow=args.follow,
+                    poll_seconds=args.poll_seconds,
+                )
+            if args.cloud_command == "merge":
+                return cloud_merge(
+                    sweep_id=args.sweep_id,
+                    cloud_bucket=args.cloud_bucket,
+                    output_dir=args.output_dir,
+                    tasks_dir=args.tasks_dir,
+                    include_artifacts=args.include_artifacts,
+                )
+            if args.cloud_command == "leaderboard-run":
+                lb_matrix = _load_matrix_file(args.matrix)
+                return cloud_leaderboard_run(
+                    suite_manifest=args.suite_manifest,
+                    matrix=lb_matrix,
+                    cloud_project=args.cloud_project,
+                    cloud_bucket=args.cloud_bucket,
+                    cloud_region=args.cloud_region,
+                    cloud_registry=args.cloud_registry,
+                    cloud_service_account=args.cloud_service_account,
+                    cloud_image_tag=args.cloud_image_tag,
+                    cloud_machine_type=args.cloud_machine_type,
+                    cloud_max_parallel=args.cloud_max_parallel,
+                    cloud_secret_prefix=args.cloud_secret_prefix,
+                    trigger_reason=args.trigger_reason,
+                    cloud_finalize_dispatch=args.cloud_finalize_dispatch,
+                    litellm_config=args.litellm_config,
+                    sweep_id=args.sweep_id,
+                    cloud_dry_run=args.cloud_dry_run,
+                )
+        except (CloudValidationError, SchemaValidationError, FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except CloudRuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     return 1
 

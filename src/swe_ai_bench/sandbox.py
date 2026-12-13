@@ -62,6 +62,7 @@ _AGY_ALLOWLISTED_AUTH_FILES: tuple[str, ...] = (
     "/".join((".gemini", "installation_id")),
     "/".join((".gemini", "antigravity-cli", "installation_id")),
     "/".join((".gemini", "antigravity-cli", "jetski_state.pbtxt")),
+    "/".join((".gemini", "antigravity-cli", "settings.json")),
 )
 
 
@@ -925,13 +926,14 @@ class WorktreeSandbox:
         return reap_sandbox_processes(self.worktree_path, self.run_token)
 
     def _ensure_venv_symlink(self) -> None:
-        parent_venv = self.repo_path / ".venv"
-        wt_venv = self.worktree_path / ".venv"
-        if parent_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
-            try:
-                wt_venv.symlink_to(parent_venv, target_is_directory=True)
-            except OSError:
-                pass
+        for dep_dir in (".venv", "node_modules"):
+            parent_dir = self.repo_path / dep_dir
+            wt_dir = self.worktree_path / dep_dir
+            if parent_dir.is_dir() and not wt_dir.exists() and not wt_dir.is_symlink():
+                try:
+                    wt_dir.symlink_to(parent_dir, target_is_directory=True)
+                except OSError:
+                    pass
 
     def _validate_base_commit(self) -> tuple[str, str]:
         ref = self.base_commit
@@ -1077,10 +1079,12 @@ class WorktreeSandbox:
         """Measure lines added, lines deleted, raw diff, and edited files BEFORE test patches are applied."""
         git_env = _clean_git_env()
         base_ref = self._snapshot_head_sha or "HEAD"
-        wt_venv = self.worktree_path / ".venv"
-        had_venv_symlink = wt_venv.is_symlink()
-        if had_venv_symlink:
-            wt_venv.unlink(missing_ok=True)
+        unlinked_symlinks = False
+        for dep_dir in (".venv", "node_modules"):
+            wt_dep = self.worktree_path / dep_dir
+            if wt_dep.is_symlink():
+                wt_dep.unlink(missing_ok=True)
+                unlinked_symlinks = True
         try:
             # Revert any incidental uv.lock sync mutations if uv.lock is tracked at base snapshot
             tracked_uv = subprocess.run(
@@ -1123,7 +1127,7 @@ class WorktreeSandbox:
                 text=True,
             ).stdout
         finally:
-            if had_venv_symlink:
+            if unlinked_symlinks:
                 self._ensure_venv_symlink()
 
         lines_added = 0
@@ -1222,8 +1226,9 @@ class WorktreeSandbox:
             if self._isolated_env is not None:
                 self._isolated_env.__exit__(exc_type, exc_val, exc_tb)
                 self._isolated_env = None
-            wt_venv = self.worktree_path / ".venv"
-            if wt_venv.is_symlink():
-                wt_venv.unlink(missing_ok=True)
+            for dep_dir in (".venv", "node_modules"):
+                wt_dep = self.worktree_path / dep_dir
+                if wt_dep.is_symlink():
+                    wt_dep.unlink(missing_ok=True)
             if self._parent_tmp.exists():
                 shutil.rmtree(self._parent_tmp, ignore_errors=True)

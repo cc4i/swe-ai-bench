@@ -1,0 +1,90 @@
+FROM python:3.14-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    GOTOOLCHAIN=auto \
+    GOMODCACHE=/home/bench/.cache/go-mod \
+    CARGO_HOME=/home/bench/.cache/cargo \
+    MISE_DATA_DIR=/home/bench/.cache/mise \
+    UV_CACHE_DIR=/home/bench/.cache/uv \
+    GOPATH=/home/bench/go \
+    GOCACHE=/home/bench/.cache/go-build \
+    PATH="/home/bench/.local/bin:/usr/local/go/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git \
+      patch \
+      diffutils \
+      make \
+      build-essential \
+      pkg-config \
+      procps \
+      lsof \
+      tini \
+      ripgrep \
+      fd-find \
+      findutils \
+      grep \
+      bash \
+      coreutils \
+      sed \
+      gawk \
+      jq \
+      file \
+      tree \
+      less \
+      bc \
+      xxd \
+      tar \
+      gzip \
+      unzip \
+      xz-utils \
+      ca-certificates \
+      curl \
+      openssh-client \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv into /usr/local/bin
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL=/usr/local/bin sh
+
+# Install Node 22 LTS + npm + pnpm
+ARG NODE_VERSION=22.14.0
+RUN ARCH="$(dpkg --print-architecture)" \
+    && case "${ARCH}" in \
+         amd64) NODE_ARCH="x64" ;; \
+         arm64) NODE_ARCH="arm64" ;; \
+         *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm -f /tmp/node.tar.xz \
+    && npm install -g pnpm
+
+# Install Go 1.24+
+ARG GO_VERSION=1.24.3
+RUN ARCH="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tar.gz \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz \
+    && rm -f /tmp/go.tar.gz
+
+# Install mise toolchain manager
+RUN curl -fsSL https://mise.jdx.dev/install.sh | MISE_INSTALL_PATH=/usr/local/bin/mise sh
+
+# Create non-root bench user (UID 1000) and non-/dev/shm cache directories
+RUN groupadd --gid 1000 bench \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash bench \
+    && mkdir -p /home/bench/.cache/go-mod /home/bench/.cache/cargo /home/bench/.cache/mise /home/bench/.cache/uv /home/bench/.cache/go-build /home/bench/go /workspace \
+    && chown -R bench:bench /home/bench /workspace
+
+# Install local swe-ai-bench package
+WORKDIR /tmp/swe-ai-bench-build
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN pip install --no-cache-dir . && rm -rf /tmp/swe-ai-bench-build
+
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+WORKDIR /workspace
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
+USER bench

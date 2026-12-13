@@ -1,0 +1,26 @@
+ARG BASE_IMAGE=swe-ai-bench-base:latest
+FROM ${BASE_IMAGE}
+
+ARG HARNESS_VERSION=latest
+ARG PACKAGE_VERSION=1.7.0
+
+USER root
+
+RUN if [ "${HARNESS_VERSION}" = "latest" ]; then \
+      npm install -g @anthropic-ai/claude-code; \
+    else \
+      npm install -g "@anthropic-ai/claude-code@${HARNESS_VERSION}"; \
+    fi \
+    && python3 -m venv /opt/litellm-venv \
+    && /opt/litellm-venv/bin/pip install --no-cache-dir "litellm[proxy]" \
+    && mkdir -p /etc/swe-ai-bench
+
+COPY docker/litellm-models.default.yaml /etc/swe-ai-bench/litellm-models.yaml
+RUN chmod 0644 /etc/swe-ai-bench/litellm-models.yaml
+
+LABEL org.opencontainers.image.version="${HARNESS_VERSION}" \
+      swe_ai_bench.harness="claude" \
+      swe_ai_bench.harness_version="${HARNESS_VERSION}" \
+      swe_ai_bench.package_version="${PACKAGE_VERSION}"
+
+USER bench

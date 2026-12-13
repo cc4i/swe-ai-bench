@@ -1,0 +1,20 @@
+ARG BASE_IMAGE=swe-ai-bench-base:latest
+FROM ${BASE_IMAGE}
+
+ARG HARNESS_VERSION=latest
+ARG PACKAGE_VERSION=1.7.0
+
+USER root
+
+RUN if [ "${HARNESS_VERSION}" = "latest" ]; then \
+      npm install -g @openai/codex; \
+    else \
+      npm install -g "@openai/codex@${HARNESS_VERSION}"; \
+    fi
+
+LABEL org.opencontainers.image.version="${HARNESS_VERSION}" \
+      swe_ai_bench.harness="codex" \
+      swe_ai_bench.harness_version="${HARNESS_VERSION}" \
+      swe_ai_bench.package_version="${PACKAGE_VERSION}"
+
+USER bench

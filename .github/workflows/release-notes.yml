@@ -1,0 +1,44 @@
+name: Regenerate Release Notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to regenerate notes for (e.g. v1.8.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release-notes:
+    name: Regenerate Release Notes (${{ inputs.tag }})
+    if: github.repository == 'cc4i/swe-ai-bench'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Default Branch with Full History
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Validate Tag and Write Release Notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SWE_AI_BENCH_RELEASE_NOTES_MODEL: ${{ vars.SWE_AI_BENCH_RELEASE_NOTES_MODEL }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid tag format: $TAG"
+            exit 1
+          fi
+          python3 scripts/release_notes.py --tag "$TAG" --repo "$REPO" --publish
