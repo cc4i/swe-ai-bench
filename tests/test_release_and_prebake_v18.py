@@ -46,8 +46,10 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
         rp_cfg = json.loads((REPO_ROOT / "release-please-config.json").read_text(encoding="utf-8"))
         self.assertEqual(rp_cfg["release-type"], "python")
         self.assertEqual(rp_cfg["package-name"], "swe-ai-bench")
+        self.assertIs(rp_cfg.get("include-component-in-tag"), False)
         self.assertTrue(rp_cfg["include-v-in-tag"])
         self.assertTrue(rp_cfg["draft"])
+        self.assertIs(rp_cfg.get("force-tag-creation"), True)
 
         root_extras = rp_cfg.get("extra-files", [])
         pkg_extras = rp_cfg.get("packages", {}).get(".", {}).get("extra-files", [])
