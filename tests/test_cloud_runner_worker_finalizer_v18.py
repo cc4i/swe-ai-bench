@@ -1061,6 +1061,50 @@ class TestCloudWorkerCliAndRealOrchestratorV18(unittest.TestCase):
         self.assertEqual(rec.meta.harness_version, "custom 1.0")
         self.assertTrue(rec.meta.isolate_global_config)
 
+    def test_default_client_instantiation_uses_keyword_token_provider(self) -> None:
+        from swe_ai_bench import cloud_finalizer, cloud_worker
+        from swe_ai_bench.cloud_gcs import CloudApiError, CloudBuildClient, CloudGcsClient, GceMetadataTokenProvider
+
+        # Worker with gcs_client=None must construct CloudGcsClient(token_provider=...) without TypeError
+        with (
+            patch.object(GceMetadataTokenProvider, "get_token", return_value="tok-w"),
+            patch.object(
+                CloudGcsClient,
+                "download_json",
+                side_effect=CloudApiError("manifest missing", status_code=404),
+            ) as mock_dl,
+        ):
+            rc_w = cloud_worker.run_worker(
+                bucket="demo-bench-bucket",
+                prefix="sweeps/sweep-20261213-001",
+                sweep_id="sweep-20261213-001",
+                shard_id="shard-01-claude",
+                gcs_client=None,
+                work_dir=self.tmp_dir / "kw_worker",
+            )
+        self.assertEqual(rc_w, 1)
+        mock_dl.assert_called_once()
+
+        # Finalizer with gcs_client=None, cloud_build_client=None must instantiate both without TypeError
+        with (
+            patch.object(GceMetadataTokenProvider, "get_token", return_value="tok-f"),
+            patch.object(
+                CloudGcsClient,
+                "download_json",
+                side_effect=CloudApiError("finalizer manifest missing", status_code=404),
+            ) as mock_fin_dl,
+            patch.object(CloudBuildClient, "get_build", return_value={"status": "SUCCESS"}),
+        ):
+            rc_f = cloud_finalizer.run_finalizer(
+                bucket="demo-bench-bucket",
+                prefix="sweeps/sweep-20261213-001",
+                sweep_id="sweep-20261213-001",
+                gcs_client=None,
+                cloud_build_client=None,
+            )
+        self.assertEqual(rc_f, 1)
+        mock_fin_dl.assert_called_once()
+
 
 class TestEntrypointRealCloudSchemasIntegrationV18(unittest.TestCase):
     def test_live_entrypoint_with_real_cloud_schemas_materialize_env(self) -> None:

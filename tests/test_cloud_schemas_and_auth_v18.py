@@ -2065,6 +2065,51 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         self.assertIn("COMPLETE", status_out.getvalue())
         self.assertIn("build log line", status_out.getvalue())
 
+        # 2b. cloud status --follow reconciles QUEUED GCS status with failed/timed-out Cloud Build and exits 1 without hanging
+        for cb_term_status, expected_shard_state in (("FAILURE", "FAILED"), ("TIMEOUT", "TIMEOUT")):
+            queued_payload = {
+                **status_payload,
+                "state": "QUEUED",
+                "tasks_completed": 0,
+                "tasks_passed": 0,
+            }
+
+            def fake_reconcile_gcloud(cmd: list[str], *, _cb_st: str = cb_term_status, _qp: dict = queued_payload, **kwargs):
+                if cmd[:3] == ["gcloud", "storage", "ls"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/status/claude:m1:s0.json\n",
+                        stderr="",
+                    )
+                if cmd[:3] == ["gcloud", "storage", "cat"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_qp), stderr="")
+                if cmd[:3] == ["gcloud", "builds", "describe"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": _cb_st}), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            rec_out = io.StringIO()
+            with (
+                patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_reconcile_gcloud),
+                patch("swe_ai_bench.cloud.time.sleep", side_effect=AssertionError("must not hang polling terminal build")),
+                patch("sys.stdout", rec_out),
+            ):
+                rc_term = cli_main(
+                    [
+                        "cloud",
+                        "status",
+                        "--sweep-id",
+                        "sweep_20261213_01",
+                        "--cloud-bucket",
+                        "demo-bkt-1",
+                        "--cloud-project",
+                        "demo-proj-1",
+                        "--follow",
+                    ]
+                )
+            self.assertEqual(rc_term, 1)
+            self.assertIn(expected_shard_state, rec_out.getvalue())
+
         # 3. cloud merge --include-artifacts path confinement & (task, config_id, trial_index) dedup
         def _make_rec(task: str, cfg: str, tool: str, backend: str = "cloud-build") -> BenchmarkRunRecord:
             return BenchmarkRunRecord(

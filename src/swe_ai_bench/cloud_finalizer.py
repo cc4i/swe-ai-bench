@@ -183,8 +183,8 @@ def run_finalizer(
     dispatch_token = active_env.get(GH_DISPATCH_TOKEN_ENV, "").strip()
 
     token_provider = GceMetadataTokenProvider()
-    gcs = gcs_client if gcs_client is not None else CloudGcsClient(token_provider)
-    cb = cloud_build_client if cloud_build_client is not None else CloudBuildClient(token_provider)
+    gcs = gcs_client if gcs_client is not None else CloudGcsClient(token_provider=token_provider)
+    cb = cloud_build_client if cloud_build_client is not None else CloudBuildClient(token_provider=token_provider)
     gh = github_dispatch_client if github_dispatch_client is not None else GitHubDispatchClient()
 
     try:

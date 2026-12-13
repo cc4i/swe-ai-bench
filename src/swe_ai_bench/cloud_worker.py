@@ -618,7 +618,7 @@ def run_worker(
     if env is not None:
         active_env.update(env)
 
-    client = gcs_client if gcs_client is not None else CloudGcsClient(GceMetadataTokenProvider())
+    client = gcs_client if gcs_client is not None else CloudGcsClient(token_provider=GceMetadataTokenProvider())
     cloud_build_id = (
         active_env.get("BUILD_ID") or active_env.get("CLOUD_BUILD_ID") or ""
     ).strip() or None

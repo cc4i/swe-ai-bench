@@ -104,6 +104,9 @@ _FORBIDDEN_CRED_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 _TERMINAL_SHARD_STATES: frozenset[str] = frozenset({"COMPLETE", "FAILED", "TIMEOUT"})
+_CB_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"SUCCESS", "FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED"}
+)
 _SAFE_SHARD_CHARS_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _SAFE_REF_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _IMAGE_URI_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,256}$")
@@ -2091,6 +2094,72 @@ def _format_status_table(statuses: list[ShardStatus]) -> str:
     return "\n".join(lines)
 
 
+def _reconcile_statuses_with_cloud_build(
+    statuses: list[ShardStatus],
+    *,
+    bucket: str,
+    sweep_id: str,
+    project: str,
+    region: str,
+) -> list[ShardStatus]:
+    reconciled: list[ShardStatus] = []
+    for s in statuses:
+        if s.state in _TERMINAL_SHARD_STATES or not s.cloud_build_id:
+            reconciled.append(s)
+            continue
+        desc = _run_gcloud(
+            [
+                "gcloud",
+                "builds",
+                "describe",
+                s.cloud_build_id,
+                "--project",
+                project,
+                "--region",
+                region,
+                "--format=json",
+            ],
+            timeout=60,
+        )
+        if desc.returncode != 0:
+            reconciled.append(s)
+            continue
+        try:
+            payload = json.loads(desc.stdout or "{}")
+        except json.JSONDecodeError:
+            reconciled.append(s)
+            continue
+        if not isinstance(payload, dict):
+            reconciled.append(s)
+            continue
+        cb_status = str(payload.get("status", "")).strip().upper()
+        if cb_status not in _CB_TERMINAL_STATUSES:
+            reconciled.append(s)
+            continue
+
+        # Re-read GCS status once in case the worker uploaded terminal status just before Cloud Build exited
+        uri = f"gs://{bucket}/sweeps/{sweep_id}/status/{s.shard_id}.json"
+        cat_res = _run_gcloud(["gcloud", "storage", "cat", uri], timeout=60)
+        if cat_res.returncode == 0:
+            try:
+                fresh = ShardStatus.from_dict(json.loads(cat_res.stdout))
+                if fresh.state in _TERMINAL_SHARD_STATES:
+                    reconciled.append(fresh)
+                    continue
+            except (json.JSONDecodeError, SchemaValidationError):
+                pass
+
+        mapped_state = "TIMEOUT" if cb_status == "TIMEOUT" else "FAILED"
+        reconciled.append(
+            replace(
+                s,
+                state=mapped_state,
+                error=f"Cloud Build ended with status {cb_status} without terminal shard status",
+            )
+        )
+    return reconciled
+
+
 def cloud_status(
     *,
     sweep_id: str,
@@ -2113,6 +2182,14 @@ def cloud_status(
 
     while True:
         statuses = _fetch_shard_statuses(bkt, swp)
+        if proj is not None:
+            statuses = _reconcile_statuses_with_cloud_build(
+                statuses,
+                bucket=bkt,
+                sweep_id=swp,
+                project=proj,
+                region=region,
+            )
         print(_format_status_table(statuses), flush=True)
 
         if shard is not None:
@@ -2146,6 +2223,8 @@ def cloud_status(
             break
         time.sleep(interval)
 
+    if follow and shard is None and any(s.state != "COMPLETE" for s in statuses):
+        return 1
     return 0
 
 
