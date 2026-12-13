@@ -662,6 +662,13 @@ def cloud_auth_set(
         f"Stored {norm_harness} ({mode}) credentials in Secret Manager secret '{resolved_secret}' "
         f"(project={proj}, cloud_build_sa={sa})."
     )
+    if norm_harness == "agy" and mode == "auth-bundle" and from_home and sys.platform == "darwin":
+        print(
+            "Warning: on macOS, 'agy login' stores OAuth tokens in macOS Keychain, which cannot be exported to Linux Cloud Build containers. "
+            f"For headless Cloud Build runs, prefer: swe-ai-bench cloud auth set agy --mode api-key --from-env GEMINI_API_KEY --cloud-project {proj} "
+            "(or bundle auth files created on Linux).",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -2059,6 +2066,22 @@ def cloud_prebake(
     return 0
 
 
+def _cat_gcs_with_retry(
+    uri: str,
+    *,
+    attempts: int = 3,
+    backoff_s: float = 0.5,
+) -> subprocess.CompletedProcess[str]:
+    total = max(1, attempts)
+    last_res = _run_gcloud(["gcloud", "storage", "cat", uri], timeout=60)
+    for attempt in range(1, total):
+        if last_res.returncode == 0:
+            return last_res
+        time.sleep(backoff_s * attempt)
+        last_res = _run_gcloud(["gcloud", "storage", "cat", uri], timeout=60)
+    return last_res
+
+
 def _fetch_shard_statuses(bucket: str, sweep_id: str) -> list[ShardStatus]:
     prefix_uri = f"gs://{bucket}/sweeps/{sweep_id}/status/"
     ls_res = _run_gcloud(["gcloud", "storage", "ls", prefix_uri], timeout=60)
@@ -2072,7 +2095,7 @@ def _fetch_shard_statuses(bucket: str, sweep_id: str) -> list[ShardStatus]:
 
     statuses: list[ShardStatus] = []
     for uri in sorted(uris):
-        cat_res = _run_gcloud(["gcloud", "storage", "cat", uri], timeout=60)
+        cat_res = _cat_gcs_with_retry(uri)
         if cat_res.returncode != 0:
             raise CloudRuntimeError(f"Failed to read {uri}: {cat_res.stderr.strip()}")
         try:
@@ -2139,7 +2162,7 @@ def _reconcile_statuses_with_cloud_build(
 
         # Re-read GCS status once in case the worker uploaded terminal status just before Cloud Build exited
         uri = f"gs://{bucket}/sweeps/{sweep_id}/status/{s.shard_id}.json"
-        cat_res = _run_gcloud(["gcloud", "storage", "cat", uri], timeout=60)
+        cat_res = _cat_gcs_with_retry(uri)
         if cat_res.returncode == 0:
             try:
                 fresh = ShardStatus.from_dict(json.loads(cat_res.stdout))
