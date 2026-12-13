@@ -971,6 +971,7 @@ class TestLayer3PromptReadinessAndGuard(unittest.TestCase):
                     "--require-ready",
                     "--min-lines",
                     "1",
+                    "--no-refine",
                 ]
             )
         self.assertEqual(rc, 0)

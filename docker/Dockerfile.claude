@@ -12,7 +12,7 @@ RUN if [ "${HARNESS_VERSION}" = "latest" ]; then \
       npm install -g "@anthropic-ai/claude-code@${HARNESS_VERSION}"; \
     fi \
     && python3 -m venv /opt/litellm-venv \
-    && /opt/litellm-venv/bin/pip install --no-cache-dir "litellm[proxy]" \
+    && /opt/litellm-venv/bin/pip install --no-cache-dir "litellm[proxy]" google-auth \
     && mkdir -p /etc/swe-ai-bench
 
 COPY docker/litellm-models.default.yaml /etc/swe-ai-bench/litellm-models.yaml

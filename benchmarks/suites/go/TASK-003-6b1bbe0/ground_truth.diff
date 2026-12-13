@@ -1,0 +1,230 @@
+diff --git a/internal/tui/model.go b/internal/tui/model.go
+index e063ac0..ac8d9fc 100644
+--- a/internal/tui/model.go
++++ b/internal/tui/model.go
+@@ -1147,6 +1147,8 @@ func (m *Model) handleChip(idx int) (tea.Model, tea.Cmd) {
+ 	}
+ 	chip := chips[idx]
+ 	target := m.snapshotActiveResource()
++	// Live-target chips (Deep RCA) resolve against the current cursor row at click time.
++	chip.Command = engine.ExpandSelectedTargetCommand(chip.Command, target)
+ 	if chip.Tier == engine.TierLocalFast {
+ 		return m.dispatchTier0(
+ 			engine.Action{
+diff --git a/kaiscore/pkg/engine/types.go b/kaiscore/pkg/engine/types.go
+index 8f9ed77..b5bf43e 100644
+--- a/kaiscore/pkg/engine/types.go
++++ b/kaiscore/pkg/engine/types.go
+@@ -190,6 +190,23 @@ type ActionChip struct {
+ 	Tier    RoutingTier `json:"tier" yaml:"tier"`
+ }
+ 
++// ChipCommandDeepRCASelected is a live-target Deep RCA chip command expanded at click time against
++// the currently selected resource (Action.Target or WorkspaceState.ActiveResource).
++const ChipCommandDeepRCASelected = "Explain issues for selected resource"
++
++// ExpandSelectedTargetCommand rewrites ChipCommandDeepRCASelected into a concrete query for target
++// ("Explain issues for <resource>/<namespace>/<name>"); any other command is returned unchanged.
++func ExpandSelectedTargetCommand(cmd string, target *ResourceRef) string {
++	if strings.TrimSpace(cmd) != ChipCommandDeepRCASelected || target == nil || strings.TrimSpace(target.Name) == "" {
++		return cmd
++	}
++	id := target.FQN()
++	if res := strings.TrimSpace(target.Resource); res != "" {
++		id = res + "/" + id
++	}
++	return "Explain issues for " + id
++}
++
+ // Validate checks that required fields on ActionChip are populated and valid.
+ func (c ActionChip) Validate() error {
+ 	if strings.TrimSpace(c.Label) == "" {
+diff --git a/kaiscore/pkg/graph/builder.go b/kaiscore/pkg/graph/builder.go
+index cec647b..2437fc2 100644
+--- a/kaiscore/pkg/graph/builder.go
++++ b/kaiscore/pkg/graph/builder.go
+@@ -33,6 +33,58 @@ func NodeID(ref engine.ResourceRef) string {
+ 	return res + "/" + ref.Namespace + "/" + ref.Name
+ }
+ 
++// graphIndexedGroups maps every resource plural indexed by Builder.Build to its allowed API groups.
++var graphIndexedGroups = func() map[string]map[string]bool {
++	out := make(map[string]map[string]bool)
++	add := func(gvrs ...engine.GVR) {
++		for _, g := range gvrs {
++			if out[g.Resource] == nil {
++				out[g.Resource] = make(map[string]bool)
++			}
++			out[g.Resource][g.Group] = true
++		}
++	}
++	add(
++		engine.GVRIngresses, engine.GVRHTTPRoutes, engine.GVRServices, engine.GVREndpointSlices,
++		engine.GVRNetworkPolicies, engine.GVRFQDNNetworkPolicies, engine.GVRFQDNNetworkPoliciesV1Alpha1,
++		engine.GVRDeployments, engine.GVRStatefulSets, engine.GVRDaemonSets, engine.GVRReplicaSets,
++		engine.GVRCronJobs, engine.GVRJobs, engine.GVRPods, engine.GVRNodes,
++		engine.GVRPersistentVolumeClaims, engine.GVRSecrets, engine.GVRConfigMaps,
++		engine.GVRHorizontalPodAutoscalers, engine.GVRPodDisruptionBudgets,
++		engine.GVRJobSets, engine.GVRLeaderWorkerSets, engine.GVRLeaderWorkerSetsV1Alpha1,
++		engine.GVRResourceClaims, engine.GVRResourceSlices, engine.GVRDeviceClasses,
++		engine.GVRKueueWorkloads, engine.GVRLocalQueues, engine.GVRClusterQueues,
++		engine.GVRProvisioningRequests, engine.GVRInferencePools, engine.GVRInferencePoolsV1Alpha2,
++		engine.GVRInferenceModelsV1Alpha2,
++	)
++	return out
++}()
++
++// graphLeafResources have exclusively inbound edges, so blast radius defaults to bottom-up traversal.
++var graphLeafResources = map[string]bool{
++	"nodes": true, "secrets": true, "configmaps": true, "persistentvolumeclaims": true,
++	"poddisruptionbudgets": true, "deviceclasses": true, "resourceslices": true,
++	"clusterqueues": true, "localqueues": true,
++}
++
++// SupportsRef reports whether ref is a resource kind indexed by Builder.Build. A non-empty
++// ref.Group must match an indexed group, so colliding third-party plurals are rejected.
++func SupportsRef(ref engine.ResourceRef) bool {
++	groups, ok := graphIndexedGroups[strings.ToLower(strings.TrimSpace(ref.Resource))]
++	if !ok {
++		return false
++	}
++	if ref.Group == "" {
++		return true
++	}
++	return groups[ref.Group]
++}
++
++// DefaultBottomUp reports whether blast-radius traversal for ref should default to bottom-up.
++func DefaultBottomUp(ref engine.ResourceRef) bool {
++	return SupportsRef(ref) && graphLeafResources[strings.ToLower(strings.TrimSpace(ref.Resource))]
++}
++
+ // Builder constructs a Graph from an engine.ClusterReader.
+ type Builder struct {
+ 	reader engine.ClusterReader
+diff --git a/kaiscore/pkg/orchestrator/dash.go b/kaiscore/pkg/orchestrator/dash.go
+index c0efee4..199c5f8 100644
+--- a/kaiscore/pkg/orchestrator/dash.go
++++ b/kaiscore/pkg/orchestrator/dash.go
+@@ -167,14 +167,16 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
+ 		return view, nil
+ 
+ 	case "topo":
+-		g, err := graph.NewBuilder(reader).Build(ctx, ns)
+-		if err != nil {
+-			return nil, err
+-		}
+ 		var bv *engine.BlastRadiusView
+ 		var targetRef *engine.ResourceRef
+ 		if len(cmd.extraTargets) > 0 {
+-			subCmd := parsedCommand{verb: "topo", target: cmd.extraTargets[0], bottomUp: cmd.bottomUp}
++			subCmd := parsedCommand{
++				verb:         "topo",
++				target:       cmd.extraTargets[0],
++				bottomUp:     cmd.bottomUp,
++				namespace:    cmd.namespace,
++				hasNamespace: cmd.hasNamespace,
++			}
+ 			resolved, rawTarget, err := o.resolveTarget(ctx, reader, act, subCmd, ns, "deployments", false)
+ 			if err != nil {
+ 				return nil, err
+@@ -182,12 +184,21 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
+ 			bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
+ 			resolved = resolveNamespacedRefIfEmpty(ctx, reader, resolved, bareDefault)
+ 			targetRef = &resolved
++			// Build the graph in the resolved target's namespace (not the workspace namespace).
++			g, err := graph.NewBuilder(reader).Build(ctx, resolved.Namespace)
++			if err != nil {
++				return nil, err
++			}
+ 			if cmd.bottomUp {
+ 				bv = g.BottomUp(resolved)
+ 			} else {
+ 				bv = g.TopDown(resolved)
+ 			}
+ 		} else {
++			g, err := graph.NewBuilder(reader).Build(ctx, ns)
++			if err != nil {
++				return nil, err
++			}
+ 			bv = g.Overview(ns)
+ 			if cmd.bottomUp {
+ 				bv = g.BottomUp(bv.Root)
+diff --git a/kaiscore/pkg/orchestrator/enrich.go b/kaiscore/pkg/orchestrator/enrich.go
+index e43c848..5be3800 100644
+--- a/kaiscore/pkg/orchestrator/enrich.go
++++ b/kaiscore/pkg/orchestrator/enrich.go
+@@ -7,6 +7,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/cc4i/kais/kaiscore/pkg/engine"
++	"github.com/cc4i/kais/kaiscore/pkg/graph"
+ )
+ 
+ // EnrichView performs non-blocking System-1 (gemini-decision-1) anomaly triage and [1..4]
+@@ -91,20 +92,26 @@ func hasAuditUndoChips(view *engine.ViewSpec) bool {
+ func candidateChipsForView(view *engine.ViewSpec, ws engine.WorkspaceState) []engine.ActionChip {
+ 	var out []engine.ActionChip
+ 	if ws.ActiveResource != nil && ws.ActiveResource.Name != "" {
+-		out = append(out,
+-			engine.ActionChip{
+-				Hotkey:  "1",
+-				Label:   "Deep RCA",
+-				Command: fmt.Sprintf("Explain issues for %s", ws.ActiveResource.FQN()),
+-				Tier:    engine.TierSystem2Deep,
+-			},
+-			engine.ActionChip{
++		// Live-target commands: resolved at click time against Action.Target (the cursor row),
++		// so the chips never pin row 0 or emit kind-less "<namespace>/<name>" targets.
++		out = append(out, engine.ActionChip{
++			Hotkey:  "1",
++			Label:   "Deep RCA",
++			Command: engine.ChipCommandDeepRCASelected,
++			Tier:    engine.TierSystem2Deep,
++		})
++		if view.Kind != engine.ViewTopologyGraph && graph.SupportsRef(*ws.ActiveResource) {
++			topoCmd := ":topo"
++			if graph.DefaultBottomUp(*ws.ActiveResource) {
++				topoCmd = ":topo --bottom-up"
++			}
++			out = append(out, engine.ActionChip{
+ 				Hotkey:  "2",
+ 				Label:   "Blast Radius",
+-				Command: fmt.Sprintf(":dash topo %s", ws.ActiveResource.FQN()),
++				Command: topoCmd,
+ 				Tier:    engine.TierLocalFast,
+-			},
+-		)
++			})
++		}
+ 	}
+ 	if view.Cockpit == nil || view.Cockpit.Kind != "sre" {
+ 		out = append(out, engine.ActionChip{Hotkey: "3", Label: "SRE Dash", Command: ":dash sre", Tier: engine.TierLocalFast})
+diff --git a/kaiscore/pkg/orchestrator/orchestrator.go b/kaiscore/pkg/orchestrator/orchestrator.go
+index 8bf66fa..26e353f 100644
+--- a/kaiscore/pkg/orchestrator/orchestrator.go
++++ b/kaiscore/pkg/orchestrator/orchestrator.go
+@@ -1333,7 +1333,11 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
+ }
+ 
+ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+-	query := o.deps.Scrubber.ScrubText(act.Input)
++	selected := act.Target
++	if selected == nil {
++		selected = o.Workspace().ActiveResource
++	}
++	query := o.deps.Scrubber.ScrubText(engine.ExpandSelectedTargetCommand(act.Input, selected))
+ 	da := o.deepAgent()
+ 	if da == nil {
+ 		return nil, &AINotConfiguredError{Query: query}
+@@ -1346,6 +1350,10 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
+ 	if ns != "" {
+ 		ws.Namespace = ns
+ 	}
++	if act.Kind == engine.ActionChipClick && act.Target != nil && strings.TrimSpace(act.Target.Name) != "" {
++		cp := *act.Target
++		ws.ActiveResource = &cp
++	}
+ 	sessID := strings.TrimSpace(act.SessionID)
+ 	if sessID == "" {
+ 		sessID = strings.TrimSpace(ws.SessionID)

@@ -1,0 +1,110 @@
+name: Leaderboard Benchmark Sweep
+
+on:
+  workflow_call:
+    inputs:
+      trigger_reason:
+        description: "Reason for triggering leaderboard sweep"
+        required: false
+        type: string
+        default: "cli_upgrade"
+  push:
+    branches: [main]
+    paths:
+      - "benchmarks/leaderboard-matrix.json"
+      - "benchmarks/litellm-models.yaml"
+  workflow_dispatch:
+    inputs:
+      trigger_reason:
+        description: "Trigger reason metadata for LeaderboardSnapshot"
+        required: false
+        type: choice
+        options:
+          - manual
+          - cli_upgrade
+          - model_config_change
+          - release
+        default: "manual"
+
+concurrency:
+  group: leaderboard-bench-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  leaderboard-sweep:
+    name: Dispatch Multi-Suite Cloud Build Sweep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Check GCP Secret Configuration
+        id: check-gcp
+        env:
+          GCP_WIF_PROVIDER: ${{ secrets.GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_BUCKET: ${{ secrets.GCP_BUCKET }}
+          GCP_ARTIFACT_REGISTRY: ${{ secrets.GCP_ARTIFACT_REGISTRY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GCP_WIF_PROVIDER:-}" ] && [ -n "${GCP_SERVICE_ACCOUNT:-}" ] && [ -n "${GCP_PROJECT_ID:-}" ] && [ -n "${GCP_BUCKET:-}" ] && [ -n "${GCP_ARTIFACT_REGISTRY:-}" ]; then
+            echo "gcp_configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gcp_configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip When GCP Secrets Are Unconfigured
+        if: steps.check-gcp.outputs.gcp_configured != 'true'
+        run: echo "GCP secrets are not configured; skipping Cloud Build leaderboard sweep."
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud CLI
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Submit Leaderboard Cloud Build Sweep & Finalizer
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_BUCKET: ${{ secrets.GCP_BUCKET }}
+          GCP_ARTIFACT_REGISTRY: ${{ secrets.GCP_ARTIFACT_REGISTRY }}
+          INPUT_TRIGGER_REASON: ${{ inputs.trigger_reason }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            REASON="model_config_change"
+          elif [ -n "${INPUT_TRIGGER_REASON:-}" ]; then
+            REASON="${INPUT_TRIGGER_REASON}"
+          else
+            REASON="manual"
+          fi
+
+          PYTHONPATH=src python3 -m swe_ai_bench cloud leaderboard-run \
+            --suite-manifest benchmarks/suites.json \
+            --matrix benchmarks/leaderboard-matrix.json \
+            --litellm-config benchmarks/litellm-models.yaml \
+            --cloud-project "$GCP_PROJECT_ID" \
+            --cloud-bucket "$GCP_BUCKET" \
+            --cloud-registry "$GCP_ARTIFACT_REGISTRY" \
+            --cloud-max-parallel 12 \
+            --trigger-reason "$REASON" \
+            --cloud-finalize-dispatch "$GITHUB_REPOSITORY"

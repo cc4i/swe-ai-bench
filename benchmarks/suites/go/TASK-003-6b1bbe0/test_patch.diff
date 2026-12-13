@@ -1,0 +1,220 @@
+diff --git a/internal/tui/model_test.go b/internal/tui/model_test.go
+index dcc8318..e04650a 100644
+--- a/internal/tui/model_test.go
++++ b/internal/tui/model_test.go
+@@ -7173,3 +7173,54 @@ func TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings(t *testing.T) {
+ 		t.Fatalf("mcp-call error outcome missing error narrative/footer or leaked :undo:\n%s", mcpErr)
+ 	}
+ }
++
++func TestBlastRadiusAndDeepRCAChipsTargetLiveCursorRow(t *testing.T) {
++	t.Parallel()
++
++	pod := func(name string) engine.TableRow {
++		ref := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "chaos-boss", Name: name}
++		return engine.TableRow{ID: name, Cells: []string{name, "1/1", "Running"}, Ref: &ref}
++	}
++	disp := newFakeDispatcher("dev-gke", "chaos-boss")
++	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
++		if act.Kind == engine.ActionChipClick {
++			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "chip result", Tier: engine.TierLocalFast}, nil
++		}
++		return &engine.ViewSpec{
++			Kind:      engine.ViewDynamicTable,
++			SubMode:   engine.ViewSubModeResourceList,
++			Title:     "Pods (chaos-boss)",
++			Tier:      engine.TierLocalFast,
++			Columns:   []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "READY", Key: "ready"}, {Name: "STATUS", Key: "status"}},
++			Rows:      []engine.TableRow{pod("checkout-edge-a"), pod("checkout-edge-b")},
++			TableMeta: &engine.TableMetadata{GVR: engine.GVRPods, Namespace: "chaos-boss"},
++			Chips: []engine.ActionChip{
++				{Hotkey: "1", Label: "Run Health Scan", Command: "health", Tier: engine.TierLocalFast},
++				{Hotkey: "2", Label: "Upgrade Check", Command: "upgrade-check", Tier: engine.TierLocalFast},
++				{Hotkey: "3", Label: "Deep RCA", Command: engine.ChipCommandDeepRCASelected, Tier: engine.TierSystem2Deep},
++				{Hotkey: "4", Label: "Blast Radius", Command: ":topo", Tier: engine.TierLocalFast},
++			},
++		}, nil
++	}
++	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
++	initAndResize(t, m, 120, 36)
++
++	// Move cursor to row 2, then press [4] Blast Radius: Target must be the moved row.
++	sendAndDrain(t, m, keyMsg("j"))
++	sendAndDrain(t, m, keyMsg("4"))
++	dispatches := disp.snapshotDispatches()
++	last := dispatches[len(dispatches)-1]
++	if last.act.Kind != engine.ActionChipClick || last.act.Input != ":topo" || last.act.Target == nil || last.act.Target.Name != "checkout-edge-b" {
++		t.Fatalf("[4] Blast Radius dispatched %+v target=%+v, want :topo on checkout-edge-b", last.act, last.act.Target)
++	}
++
++	// Reload the table, move to row 2, press [3] Deep RCA: query expands against the cursor row.
++	sendAndDrain(t, m, keyMsg("esc"))
++	sendAndDrain(t, m, keyMsg("j"))
++	sendAndDrain(t, m, keyMsg("3"))
++	dispatches = disp.snapshotDispatches()
++	last = dispatches[len(dispatches)-1]
++	if !last.act.Deep || last.act.Input != "Explain issues for pods/chaos-boss/checkout-edge-b" {
++		t.Fatalf("[3] Deep RCA dispatched Input=%q Deep=%v, want expanded cursor-row query", last.act.Input, last.act.Deep)
++	}
++}
+diff --git a/kaiscore/pkg/graph/graph_test.go b/kaiscore/pkg/graph/graph_test.go
+index ac41842..252b23d 100644
+--- a/kaiscore/pkg/graph/graph_test.go
++++ b/kaiscore/pkg/graph/graph_test.go
+@@ -731,3 +731,41 @@ func TestBlastRadiusGraphRuntimeFlowAndFQDNOverlayBounded(t *testing.T) {
+ 		t.Fatalf("Build with failing NetworkFlowProvider should degrade gracefully, got: %v", err)
+ 	}
+ }
++
++func TestSupportsRefAndDefaultBottomUp(t *testing.T) {
++	t.Parallel()
++	cases := []struct {
++		name     string
++		ref      engine.ResourceRef
++		supports bool
++		bottomUp bool
++	}{
++		{"core pod", engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "chaos-boss", Name: "checkout-edge-1"}, true, false},
++		{"apps deployment", engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "ns", Name: "api"}, true, false},
++		{"service", engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "ns", Name: "api"}, true, false},
++		{"ingress", engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "ns", Name: "web"}, true, false},
++		{"httproute", engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "ns", Name: "r"}, true, false},
++		{"jobset", engine.ResourceRef{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets", Namespace: "ns", Name: "train"}, true, false},
++		{"node leaf", engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-node-1"}, true, true},
++		{"secret leaf", engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "ns", Name: "tls"}, true, true},
++		{"configmap leaf", engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "ns", Name: "cfg"}, true, true},
++		{"pvc leaf", engine.ResourceRef{Version: "v1", Resource: "persistentvolumeclaims", Namespace: "ns", Name: "data"}, true, true},
++		{"pdb leaf", engine.ResourceRef{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets", Namespace: "ns", Name: "pdb"}, true, true},
++		{"clusterqueue leaf", engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "clusterqueues", Name: "cq"}, true, true},
++		{"kueue workloads", engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads", Namespace: "ns", Name: "w"}, true, false},
++		{"events unsupported", engine.ResourceRef{Version: "v1", Resource: "events", Namespace: "ns", Name: "e1"}, false, false},
++		{"namespaces unsupported", engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "ns"}, false, false},
++		{"serviceaccounts unsupported", engine.ResourceRef{Version: "v1", Resource: "serviceaccounts", Namespace: "ns", Name: "default"}, false, false},
++		{"pod metrics group collision", engine.ResourceRef{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods", Namespace: "ns", Name: "p"}, false, false},
++		{"third-party workloads collision", engine.ResourceRef{Group: "example.com", Version: "v1", Resource: "workloads", Namespace: "ns", Name: "w"}, false, false},
++		{"empty resource", engine.ResourceRef{Name: "x"}, false, false},
++	}
++	for _, tc := range cases {
++		if got := graph.SupportsRef(tc.ref); got != tc.supports {
++			t.Errorf("%s: SupportsRef(%+v) = %v, want %v", tc.name, tc.ref, got, tc.supports)
++		}
++		if got := graph.DefaultBottomUp(tc.ref); got != tc.bottomUp {
++			t.Errorf("%s: DefaultBottomUp(%+v) = %v, want %v", tc.name, tc.ref, got, tc.bottomUp)
++		}
++	}
++}
+diff --git a/kaiscore/pkg/orchestrator/orchestrator_test.go b/kaiscore/pkg/orchestrator/orchestrator_test.go
+index 319a00c..43f6280 100644
+--- a/kaiscore/pkg/orchestrator/orchestrator_test.go
++++ b/kaiscore/pkg/orchestrator/orchestrator_test.go
+@@ -4457,3 +4457,110 @@ func TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings(t *testing.T) {
+ 		t.Errorf(":policy observe invalidation reason = %q, want policy-changed", agentStub.invalidatedWith)
+ 	}
+ }
++
++func findChip(chips []engine.ActionChip, label string) (engine.ActionChip, bool) {
++	for _, c := range chips {
++		if c.Label == label {
++			return c, true
++		}
++	}
++	return engine.ActionChip{}, false
++}
++
++func TestBlastRadiusChipLiveTargetAndGraphKindGating(t *testing.T) {
++	t.Parallel()
++	ctx := context.Background()
++	r := newTestFixtureReader("prod")
++	deep := &stubDeepAgent{}
++	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, DeepAgent: deep, ClusterContext: "prod-gke", Namespace: "prod"})
++
++	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"}
++	nodeRef := engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "prod-node-1"}
++	eventRef := engine.ResourceRef{Version: "v1", Resource: "events", Namespace: "prod", Name: "checkout-api-1.17a"}
++	tableView := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods (prod)", Tier: engine.TierLocalFast}
++
++	// 1. Namespaced Pod: Blast Radius is a live-target ":topo" (never ":dash topo <ns>/<name>").
++	orch.SetActiveResource(&podRef)
++	enr, err := orch.EnrichView(ctx, tableView)
++	if err != nil {
++		t.Fatalf("EnrichView(pod): %v", err)
++	}
++	br, ok := findChip(enr.Chips, "Blast Radius")
++	if !ok || br.Command != ":topo" || br.Tier != engine.TierLocalFast {
++		t.Fatalf("pod Blast Radius chip = %+v ok=%v, want live-target :topo", br, ok)
++	}
++	rca, ok := findChip(enr.Chips, "Deep RCA")
++	if !ok || rca.Command != engine.ChipCommandDeepRCASelected {
++		t.Fatalf("Deep RCA chip = %+v ok=%v, want live-target command", rca, ok)
++	}
++
++	// 2. Clicking Blast Radius renders the cursor row's graph (no "unknown kind" error).
++	v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: br.Command, Target: &podRef}, nil)
++	if err != nil {
++		t.Fatalf("Blast Radius chip click on pod: %v", err)
++	}
++	if v.Kind != engine.ViewTopologyGraph || v.Graph == nil || v.Graph.Root.Resource != "pods" || v.Graph.Root.Name != "checkout-api-1" || len(v.Graph.Edges) == 0 {
++		t.Fatalf("pod blast radius view = kind %v graph %+v", v.Kind, v.Graph)
++	}
++
++	// 3. Leaf Node defaults to bottom-up so the graph shows impacted pods.
++	orch.SetActiveResource(&nodeRef)
++	enr, _ = orch.EnrichView(ctx, &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Nodes", Tier: engine.TierLocalFast})
++	br, ok = findChip(enr.Chips, "Blast Radius")
++	if !ok || br.Command != ":topo --bottom-up" {
++		t.Fatalf("node Blast Radius chip = %+v ok=%v, want :topo --bottom-up", br, ok)
++	}
++	v, err = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: br.Command, Target: &nodeRef}, nil)
++	if err != nil || v.Graph == nil || v.Graph.Direction != "bottom-up" || len(v.Graph.Edges) == 0 {
++		t.Fatalf("node blast radius = %+v err=%v", v, err)
++	}
++
++	// 4. Unsupported kinds and topology views hide Blast Radius.
++	orch.SetActiveResource(&eventRef)
++	enr, _ = orch.EnrichView(ctx, &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Events", Tier: engine.TierLocalFast})
++	if c, ok := findChip(enr.Chips, "Blast Radius"); ok {
++		t.Fatalf("events must not show Blast Radius, got %+v", c)
++	}
++	orch.SetActiveResource(&podRef)
++	enr, _ = orch.EnrichView(ctx, v)
++	if c, ok := findChip(enr.Chips, "Blast Radius"); ok {
++		t.Fatalf("topology view must not show Blast Radius, got %+v", c)
++	}
++
++	// 5. Deep RCA expands against the live click target, not the enrichment-time row.
++	otherPod := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-2"}
++	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: engine.ChipCommandDeepRCASelected, Target: &otherPod, Deep: true}, nil); err != nil {
++		t.Fatalf("Deep RCA chip click: %v", err)
++	}
++	if deep.lastReq.Query != "Explain issues for pods/prod/checkout-api-2" {
++		t.Fatalf("Deep RCA query = %q", deep.lastReq.Query)
++	}
++	if deep.lastReq.Workspace.ActiveResource == nil || deep.lastReq.Workspace.ActiveResource.Name != "checkout-api-2" {
++		t.Fatalf("Deep RCA workspace active resource = %+v", deep.lastReq.Workspace.ActiveResource)
++	}
++
++	// 6. :dash topo <kind>/<name> -n <ns> resolves the explicit namespace and builds there.
++	orch.SetActiveResource(nil)
++	v, err = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash topo pods/checkout-api-1 -n prod", Namespace: "default"}, nil)
++	if err != nil || v.Graph == nil || v.Graph.Root.Namespace != "prod" || v.Graph.Root.Name != "checkout-api-1" || len(v.Graph.Edges) == 0 {
++		t.Fatalf(":dash topo pods/checkout-api-1 -n prod = %+v err=%v", v, err)
++	}
++}
++
++func TestExpandSelectedTargetCommand(t *testing.T) {
++	t.Parallel()
++	pod := &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "ns", Name: "p"}
++	node := &engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "n1"}
++	if got := engine.ExpandSelectedTargetCommand(engine.ChipCommandDeepRCASelected, pod); got != "Explain issues for pods/ns/p" {
++		t.Fatalf("pod expansion = %q", got)
++	}
++	if got := engine.ExpandSelectedTargetCommand(engine.ChipCommandDeepRCASelected, node); got != "Explain issues for nodes/n1" {
++		t.Fatalf("node expansion = %q", got)
++	}
++	if got := engine.ExpandSelectedTargetCommand(engine.ChipCommandDeepRCASelected, nil); got != engine.ChipCommandDeepRCASelected {
++		t.Fatalf("nil target expansion = %q", got)
++	}
++	if got := engine.ExpandSelectedTargetCommand("why is my pod slow", pod); got != "why is my pod slow" {
++		t.Fatalf("free-form query must be unchanged, got %q", got)
++	}
++}

@@ -17,7 +17,7 @@ Active Release: **v1.0-mvp**
 
 - [ ] Add telemetry & observability monitoring
 - [ ] Add continuous anomaly diagnostic sidecar
-- [ ] **v1.8.0**: Release pipeline, polyglot/LiteLLM prebaked harnesses, Secret Manager auth, Cloud Build remote runner & Finalizer (Phase 1) + automated Python/Go GitHub Pages leaderboard (Phase 2) ([spec](../specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md), [phase-1 plan](2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md))
+- [x] **v1.8.0**: Release pipeline, polyglot/LiteLLM prebaked harnesses, Secret Manager auth, Cloud Build remote runner & Finalizer (Phase 1) + automated Python/Go GitHub Pages leaderboard & static site (Phase 2) ([spec](../specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md), [phase-1 plan](2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md), [phase-2 plan](2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-plan.md))
 
 ---
 

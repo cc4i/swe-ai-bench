@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "suites": [
+    {
+      "suite_id": "python-swe-ai-bench",
+      "language": "python",
+      "repo_slug": "cc4i/swe-ai-bench",
+      "repo_url": "https://github.com/cc4i/swe-ai-bench.git",
+      "tasks_dir": "suites/python",
+      "test_cmd": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-v"
+      ]
+    },
+    {
+      "suite_id": "go-kais",
+      "language": "go",
+      "repo_slug": "cc4i/kais",
+      "repo_url": "https://github.com/cc4i/kais.git",
+      "tasks_dir": "suites/go",
+      "test_cmd": [
+        "go",
+        "test",
+        "-v",
+        "-count=1",
+        "./internal/...",
+        "./kaiscore/..."
+      ]
+    }
+  ]
+}

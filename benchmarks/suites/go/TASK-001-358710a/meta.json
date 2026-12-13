@@ -1,0 +1,22 @@
+{
+  "short_id": "TASK-001",
+  "title": "fix(tui): drop the KAIS logo card from the ? shortcuts overlay",
+  "difficulty": "Medium",
+  "effort_score": 46,
+  "effective_src_lines": 58,
+  "recommended_timeout_seconds": 600,
+  "summary": "Version and 'by CC' credit move to the overlay subtitle as sanitized plain text; renderKaisLogo is deleted; the header wordmark is unchanged.",
+  "criteria": "Pass tests in internal/tui/keymap_test.go, internal/tui/views_test.go (exit code 0, 0 regressions).",
+  "files": "internal/tui/overlay.go, internal/tui/overlay_model.go, internal/tui/views.go",
+  "category": "bugfix",
+  "commit_sha": "358710a67a99d8beba1ffc4e349d4b056c050b02",
+  "verified": true,
+  "warnings": [],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "mined",
+  "prompt_synthesizer": null,
+  "task_origin": "commit",
+  "parent_commit": null,
+  "slicer_model": null
+}

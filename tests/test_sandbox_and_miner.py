@@ -191,6 +191,7 @@ class TestSandboxAndMiner(unittest.TestCase):
             )
             stats = sandbox.capture_diff_stats()
             self.assertEqual(stats["edited_files"], ["src/pricing.py"])
+            self.assertNotIn("uv.lock", stats["raw_diff"])
             self.assertEqual((sandbox.worktree_path / "uv.lock").read_text(encoding="utf-8"), "version = 1\n")
 
     def test_worktree_sandbox_does_not_fail_when_no_uv_lock_tracked(self):
@@ -204,6 +205,8 @@ class TestSandboxAndMiner(unittest.TestCase):
             (sandbox.worktree_path / "uv.lock").write_text("ephemeral\n", encoding="utf-8")
             stats = sandbox.capture_diff_stats()
             self.assertEqual(stats["edited_files"], ["src/pricing.py"])
+            self.assertNotIn("uv.lock", stats.get("raw_diff", ""))
+            self.assertFalse((sandbox.worktree_path / "uv.lock").exists())
 
     def test_worktree_sandbox_preserves_venv_symlink_for_verification_and_safe_exit(self):
         # 1. Target repo with .venv: excluded from diff stats, restored immediately after capture_diff_stats,
@@ -379,7 +382,18 @@ class TestSandboxAndMiner(unittest.TestCase):
         (wt / "src").mkdir(parents=True)
         (wt / ".venv" / "bin").mkdir(parents=True)
 
-        # Strips GIT_DIR / GIT_INDEX_FILE, prepends src + wt, activates .venv
+        # Strips GIT_DIR / GIT_INDEX_FILE and harness-only env vars, prepends src + wt, activates .venv
+        leaked_harness_vars = (
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "ANTIGRAVITY_BRAIN_DIR",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "AGY_ADC_AUTH",
+            "SWE_AI_BENCH_CREDENTIAL_MODE",
+            "SWE_AI_BENCH_CREDENTIAL_HARNESS",
+            "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON",
+        )
         with patch.dict(
             os.environ,
             {
@@ -387,6 +401,7 @@ class TestSandboxAndMiner(unittest.TestCase):
                 "GIT_INDEX_FILE": ".git/index",
                 "PYTHONPATH": "/existing/pp",
                 "PATH": "/usr/bin:/bin",
+                **{k: f"leaked_{k}" for k in leaked_harness_vars},
             },
             clear=False,
         ):
@@ -395,11 +410,12 @@ class TestSandboxAndMiner(unittest.TestCase):
                 [
                     sys.executable,
                     "-c",
-                    "import os; print(os.environ.get('GIT_DIR', 'CLEAN')); "
+                    "import json, os; print(os.environ.get('GIT_DIR', 'CLEAN')); "
                     "print(os.environ.get('GIT_INDEX_FILE', 'CLEAN')); "
                     "print(os.environ['PYTHONPATH']); "
                     "print(os.environ['VIRTUAL_ENV']); "
-                    "print(os.environ['PATH'].split(os.pathsep)[0])",
+                    "print(os.environ['PATH'].split(os.pathsep)[0]); "
+                    f"print(json.dumps({{k: os.environ.get(k) for k in {leaked_harness_vars!r}}}))",
                 ],
                 timeout_seconds=10,
             )
@@ -411,6 +427,8 @@ class TestSandboxAndMiner(unittest.TestCase):
         self.assertEqual(lines[2], f"{wt / 'src'}:{wt}:/existing/pp")
         self.assertEqual(lines[3], str(wt / ".venv"))
         self.assertEqual(lines[4], str(wt / ".venv" / "bin"))
+        import json as _json
+        self.assertEqual(_json.loads(lines[5]), {k: None for k in leaked_harness_vars})
 
         # Timeout returns (124, ..., True)
         rc_to, _out_to, timed_out_flag = run_command_in_worktree(
@@ -635,6 +653,20 @@ class TestSandboxAndMiner(unittest.TestCase):
                 env_claude = iso_sb.agent_env(tool="claude-code")
                 self.assertNotIn("HOME", env_claude)
                 self.assertNotIn("CODEX_HOME", env_claude)
+
+                # Agent PYTHONPATH prepends worktree/src and worktree even without editable .venv .pth
+                pp_with_existing = iso_sb.agent_env(base_env={"PYTHONPATH": "/existing/pp"}, tool="claude-code")["PYTHONPATH"]
+                self.assertEqual(
+                    pp_with_existing,
+                    f"{iso_sb.worktree_path / 'src'}{os.pathsep}{iso_sb.worktree_path}{os.pathsep}/existing/pp",
+                )
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("PYTHONPATH", None)
+                    pp_clean = iso_sb.agent_env(tool="antigravity")["PYTHONPATH"]
+                    self.assertEqual(
+                        pp_clean,
+                        f"{iso_sb.worktree_path / 'src'}{os.pathsep}{iso_sb.worktree_path}",
+                    )
 
                 env_custom = iso_sb.agent_env(tool="custom-agent")
                 self.assertNotIn("HOME", env_custom)

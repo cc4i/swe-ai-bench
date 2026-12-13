@@ -1,3 +1,11 @@
+general_settings:
+  disable_spend_logs: true
+
+litellm_settings:
+  drop_params: true
+  modify_params: true
+  set_verbose: false
+
 model_list:
   - model_name: gemini-4-neon-medium
     litellm_params:

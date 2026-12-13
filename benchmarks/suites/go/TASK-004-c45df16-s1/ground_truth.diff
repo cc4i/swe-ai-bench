@@ -1,0 +1,34 @@
+diff --git a/kaiscore/pkg/orchestrator/orchestrator.go b/kaiscore/pkg/orchestrator/orchestrator.go
+index 599fe0d..6d0905d 100644
+--- a/kaiscore/pkg/orchestrator/orchestrator.go
++++ b/kaiscore/pkg/orchestrator/orchestrator.go
+@@ -711,7 +711,7 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
+ 	case "dash", "dashboard":
+ 		return o.handleDash(ctx, act, cmd, ns, ctxName, reader)
+ 
+-	case "flows":
++	case "flows", "hubble":
+ 		return o.handleFlows(ctx, cmd, ns, ctxName, reader)
+ 
+ 	default:
+diff --git a/kaiscore/pkg/orchestrator/tier0_verbs.go b/kaiscore/pkg/orchestrator/tier0_verbs.go
+index fa86954..0647931 100644
+--- a/kaiscore/pkg/orchestrator/tier0_verbs.go
++++ b/kaiscore/pkg/orchestrator/tier0_verbs.go
+@@ -208,10 +208,14 @@ func sortResourceDocs(docs []engine.ResourceDoc) {
+ 
+ func (o *Orchestrator) handleNS(ctx context.Context, cmd parsedCommand, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+ 	ctxName := o.Workspace().ClusterContext
+-	if strings.TrimSpace(cmd.target) == "" {
++	if strings.TrimSpace(cmd.target) == "" && !cmd.allNamespaces {
+ 		return o.renderResourceList(ctx, "NS", engine.GVRNamespaces, "", ctxName, reader, cmd)
+ 	}
+-	o.SetNamespace(cmd.target)
++	targetNS := cmd.target
++	if cmd.allNamespaces {
++		targetNS = ""
++	}
++	o.SetNamespace(targetNS)
+ 	norm := o.Workspace().Namespace
+ 	return o.renderResourceList(ctx, tier0Title("po", engine.GVRPods, norm, ctxName), engine.GVRPods, norm, ctxName, reader, cmd)
+ }

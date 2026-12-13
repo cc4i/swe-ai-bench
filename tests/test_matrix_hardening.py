@@ -2080,6 +2080,15 @@ class TestAmendmentA1ValidityFixes(unittest.TestCase):
         self.assertIn("## Benchmark Execution Constraints", delivered)
         self.assertIn("Hard wall-clock limit: 30 seconds.", delivered)
         self.assertIn("Verify with targeted tests only", delivered)
+        self.assertIn("Tool & turn efficiency:", delivered)
+        self.assertIn("batch independent read-only shell/grep/file-read calls in parallel", delivered)
+        self.assertIn("300-600 lines", delivered)
+        self.assertIn("never re-read line ranges already shown in context", delivered)
+        self.assertIn("skip peripheral packages unless a compile or test failure points there", delivered)
+        self.assertIn(
+            "Do not create new test files, add new test functions, or edit existing test files unless the task prompt explicitly requires test edits; hidden verification tests are applied after you exit.",
+            delivered,
+        )
         self.assertIn("Run every command in the foreground.", delivered)
         self.assertTrue(delivered.rstrip().endswith("Stop as soon as the targeted tests pass."))
 

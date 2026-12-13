@@ -51,6 +51,7 @@ from swe_ai_bench.refiner import (
     RefineConfig,
     RefineSummary,
     TaskPromptRefiner,
+    validate_refine_options,
 )
 from swe_ai_bench.report import (
     generate_reports,
@@ -503,6 +504,46 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Exclude commits whose mined prompt is classified as needs_review",
     )
+    p_mine.add_argument(
+        "--refine",
+        dest="refine_prompts",
+        action="store_true",
+        default=True,
+        help="Automatically refine mined non-sliced task prompts via refine-tasks across all languages (default)",
+    )
+    p_mine.add_argument(
+        "--no-refine",
+        dest="refine_prompts",
+        action="store_false",
+        help="Skip mandatory post-mine prompt refinement (not recommended for production benchmarks)",
+    )
+    p_mine.add_argument(
+        "--refine-tool",
+        default=DEFAULT_REFINE_TOOL,
+        help=f"Refiner adapter tool name (default: {DEFAULT_REFINE_TOOL})",
+    )
+    p_mine.add_argument(
+        "--refine-model",
+        default=DEFAULT_REFINE_MODEL,
+        help=f"Refiner model name (default: {DEFAULT_REFINE_MODEL})",
+    )
+    p_mine.add_argument(
+        "--refine-command-template",
+        default=None,
+        help="Optional command template for custom/template refiner adapter",
+    )
+    p_mine.add_argument(
+        "--refine-timeout",
+        type=int,
+        default=180,
+        help="Per-attempt refiner timeout in seconds (1..86400)",
+    )
+    p_mine.add_argument(
+        "--refine-max-retries",
+        type=int,
+        default=1,
+        help="Maximum refiner verification-feedback retries after attempt 1 (0..3)",
+    )
 
     # 3. run
     p_run = sub.add_parser(
@@ -870,6 +911,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--sweep-id", default=None, help="Optional explicit sweep ID")
     p_lb.add_argument("--cloud-dry-run", action="store_true", default=False, help="Validate and stage locally without uploading or submitting")
 
+    # 9. site
+    p_site = sub.add_parser(
+        "site",
+        help="Generate static leaderboard website assets from LeaderboardSnapshot files",
+    )
+    site_sub = p_site.add_subparsers(dest="site_action", required=True)
+    p_site_build = site_sub.add_parser("build", help="Render static GitHub Pages leaderboard site")
+    p_site_build.add_argument("--snapshots-dir", type=Path, required=True, help="Directory of LeaderboardSnapshot *.json files")
+    p_site_build.add_argument("--output-dir", type=Path, required=True, help="Output static site directory")
+    p_site_build.add_argument("--title", default="swe-ai-bench — Cross-Harness Benchmark Leaderboard", help="Optional page title")
+
     return parser
 
 
@@ -1126,12 +1178,54 @@ def main(argv: list[str] | None = None) -> int:
                 overwrite=args.overwrite,
                 require_ready=args.require_ready,
             )
+            if args.refine_prompts:
+                pre_refine_cfg = RefineConfig(
+                    tool=args.refine_tool,
+                    model=args.refine_model,
+                    command_template=args.refine_command_template,
+                    only_needs_review=False,
+                    timeout_seconds=args.refine_timeout,
+                    max_retries=args.refine_max_retries,
+                    dry_run=args.dry_run,
+                    fail_on_error=True,
+                )
+                validate_refine_options(pre_refine_cfg)
             miner = GitTaskMiner(args.repo)
             summary = miner.mine_tasks_with_summary(output_dir=args.output, config=cfg)
         except (FileNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         print(_format_mining_summary(summary, args.repo, args.output, dry_run=args.dry_run))
+        if args.refine_prompts and not args.dry_run:
+            ids_to_refine = tuple(
+                s.task_id for s in summary.selected_summaries if s.task_origin != "sliced_commit"
+            )
+            if ids_to_refine:
+                try:
+                    refine_cfg = RefineConfig(
+                        tool=args.refine_tool,
+                        model=args.refine_model,
+                        command_template=args.refine_command_template,
+                        only_needs_review=False,
+                        task_ids=ids_to_refine,
+                        timeout_seconds=args.refine_timeout,
+                        max_retries=args.refine_max_retries,
+                        dry_run=False,
+                        fail_on_error=True,
+                    )
+                    refine_summary = TaskPromptRefiner().refine_tasks(args.output, refine_cfg)
+                except (FileNotFoundError, ValueError) as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 2
+                print(_format_refine_summary(refine_summary, dry_run=False))
+                if refine_summary.failed_count >= 1 or (
+                    refine_summary.attempted_count > 0 and refine_summary.refined_count == 0
+                ):
+                    print(
+                        f"Error: prompt refinement failed for {refine_summary.failed_count} mined task(s) (fail-closed).",
+                        file=sys.stderr,
+                    )
+                    return 1
         return 0
 
     if args.subcommand == "run":
@@ -1443,6 +1537,28 @@ def main(argv: list[str] | None = None) -> int:
         except CloudRuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+
+    if args.subcommand == "site":
+        from swe_ai_bench.site import SiteBuildError, build_site
+
+        if args.site_action == "build":
+            try:
+                site_res = build_site(
+                    snapshots_dir=args.snapshots_dir,
+                    output_dir=args.output_dir,
+                    title=args.title,
+                )
+            except (SiteBuildError, SchemaValidationError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            except OSError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(
+                f"Built leaderboard site ({site_res.snapshot_count} snapshot(s), "
+                f"latest={site_res.latest_sweep_id}) -> {site_res.output_dir}"
+            )
+            return 0
 
     return 1
 

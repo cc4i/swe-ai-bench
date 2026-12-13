@@ -381,6 +381,37 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
                 pass
 
 
+_HARNESS_VERIFY_ENV_STRIP: tuple[str, ...] = (
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "ANTIGRAVITY_BRAIN_DIR",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "AGY_ADC_AUTH",
+    "SWE_AI_BENCH_CREDENTIAL_MODE",
+    "SWE_AI_BENCH_CREDENTIAL_HARNESS",
+    "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON",
+)
+
+
+def _build_worktree_pythonpath(worktree_path: Path, existing_pp: str = "") -> str:
+    """Build PYTHONPATH prepending sandbox src/, worktree root, and mapped editable paths."""
+    wt_paths: list[str] = []
+    seen: set[str] = set()
+    src_dir = worktree_path / "src"
+    candidates: list[str] = []
+    if src_dir.is_dir():
+        candidates.append(str(src_dir))
+    candidates.append(str(worktree_path))
+    candidates.extend(sandbox_editable_paths(worktree_path))
+    for path_str in candidates:
+        if path_str and path_str not in seen:
+            seen.add(path_str)
+            wt_paths.append(path_str)
+    clean_existing = existing_pp.strip()
+    return os.pathsep.join(wt_paths + ([clean_existing] if clean_existing else []))
+
+
 def run_command_in_worktree(
     worktree_path: Path,
     cmd: list[str],
@@ -388,14 +419,9 @@ def run_command_in_worktree(
 ) -> tuple[int, str, bool]:
     """Run a verification command inside a sandbox with clean Git env, PYTHONPATH, .venv PATH, and PGID cleanup."""
     env = _clean_git_env()
-    wt_paths: list[str] = []
-    src_dir = worktree_path / "src"
-    if src_dir.is_dir():
-        wt_paths.append(str(src_dir))
-    wt_paths.append(str(worktree_path))
-    wt_paths.extend(sandbox_editable_paths(worktree_path))
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = ":".join(wt_paths + ([existing_pp] if existing_pp else []))
+    for harness_var in _HARNESS_VERIFY_ENV_STRIP:
+        env.pop(harness_var, None)
+    env["PYTHONPATH"] = _build_worktree_pythonpath(worktree_path, env.get("PYTHONPATH", ""))
     venv_dir = worktree_path / ".venv"
     venv_bin = venv_dir / "bin"
     if venv_bin.is_dir():
@@ -908,13 +934,11 @@ class WorktreeSandbox:
         return restored
 
     def agent_env(self, base_env: dict[str, str] | None = None, *, tool: str = "") -> dict[str, str]:
-        """Extra env for the agent: run token, editable paths, and optional global config isolation."""
+        """Extra env for the agent: run token, worktree PYTHONPATH, and optional global config isolation."""
         env = dict(base_env or {})
         env[RUN_TOKEN_ENV] = self.run_token
-        editable = sandbox_editable_paths(self.worktree_path)
-        if editable:
-            existing = env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
-            env["PYTHONPATH"] = os.pathsep.join(editable + ([existing] if existing else []))
+        existing_pp = env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+        env["PYTHONPATH"] = _build_worktree_pythonpath(self.worktree_path, existing_pp)
         if self.isolate_global_config and self._isolated_env is not None:
             env = self._isolated_env.build_env(env, tool=tool)
         return env
@@ -1102,6 +1126,10 @@ class WorktreeSandbox:
                     capture_output=True,
                     text=True,
                 )
+            else:
+                uv_lock_path = self.worktree_path / "uv.lock"
+                if not uv_lock_path.is_symlink() and uv_lock_path.is_file():
+                    uv_lock_path.unlink(missing_ok=True)
             # Stage untracked non-ignored files with intent-to-add so git diff counts new files created by agent
             subprocess.run(
                 ["git", "add", "-N", "."],

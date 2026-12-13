@@ -1,0 +1,24 @@
+{
+  "short_id": "TASK-003",
+  "title": "fix(tui): make [4] Blast Radius target the live cursor row and gate it to graph-indexed kinds",
+  "difficulty": "Hard",
+  "effort_score": 100,
+  "effective_src_lines": 101,
+  "recommended_timeout_seconds": 900,
+  "summary": "- graph: add SupportsRef/DefaultBottomUp aligned with Builder.Build (group-checked) - enrich: Blast Radius dispatches live-target :topo (:topo --bottom-up for leaf kinds) instead of kind-less ':dash topo <namespace>/<name>' (unknown kind...",
+  "criteria": "Pass tests in internal/tui/model_test.go, kaiscore/pkg/graph/graph_test.go, kaiscore/pkg/orchestrator/orchestrator_test.go (exit code 0, 0 regressions).",
+  "files": "internal/tui/model.go, kaiscore/pkg/engine/types.go, kaiscore/pkg/graph/builder.go, kaiscore/pkg/orchestrator/dash.go, kaiscore/pkg/orchestrator/enrich.go (+more)",
+  "category": "bugfix",
+  "commit_sha": "6b1bbe00d463c79346edc4b1441d14c8a30b8f4a",
+  "verified": true,
+  "warnings": [
+    "interface_inferred_from_diff"
+  ],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "mined",
+  "prompt_synthesizer": null,
+  "task_origin": "commit",
+  "parent_commit": null,
+  "slicer_model": null
+}

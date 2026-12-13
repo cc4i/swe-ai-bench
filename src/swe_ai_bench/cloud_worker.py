@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -646,6 +647,12 @@ def run_worker(
         os.environ[key] = value
         active_env[key] = value
 
+    def _pop_process_env(key: str) -> None:
+        if key not in saved_env_keys:
+            saved_env_keys[key] = os.environ.get(key)
+        os.environ.pop(key, None)
+        active_env.pop(key, None)
+
     try:
         manifest_raw = client.download_json(
             norm_bucket,
@@ -716,6 +723,15 @@ def run_worker(
             if not cfg_path.is_file():
                 raise FileNotFoundError(f"LiteLLM config not found: {cfg_path}")
 
+            loopback_key = (
+                active_env.get("LITELLM_MASTER_KEY")
+                or os.environ.get("LITELLM_MASTER_KEY")
+                or f"sk-loopback-{secrets.token_hex(16)}"
+            ).strip()
+            litellm_env = dict(active_env)
+            litellm_env["LITELLM_MASTER_KEY"] = loopback_key
+            litellm_env.setdefault("LITELLM_LOG", "ERROR")
+
             litellm_proc = popen_fn(
                 [
                     litellm_bin,
@@ -725,8 +741,10 @@ def run_worker(
                     LITELLM_PORT,
                     "--config",
                     str(cfg_path),
+                    "--num_workers",
+                    "1",
                 ],
-                env=dict(active_env),
+                env=litellm_env,
             )
             deadline = monotonic_fn() + LITELLM_READY_TIMEOUT_S
             while True:
@@ -739,8 +757,11 @@ def run_worker(
                 sleep_fn(0.25)
 
             _set_process_env("ANTHROPIC_BASE_URL", LITELLM_BASE_URL)
-            if not (active_env.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or "").strip():
-                _set_process_env("ANTHROPIC_AUTH_TOKEN", "litellm-loopback")
+            _set_process_env("ANTHROPIC_AUTH_TOKEN", loopback_key)
+            _set_process_env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            _set_process_env("DISABLE_TELEMETRY", "1")
+            _set_process_env("DISABLE_AUTOUPDATER", "1")
+            _pop_process_env("ANTHROPIC_API_KEY")
 
         harness_version = version_detector_fn(entry, active_env)
 

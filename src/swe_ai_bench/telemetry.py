@@ -833,12 +833,14 @@ def _merge_claude_assistant_message(
     content_blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
     tool_uses: list[dict[str, Any]] = []
     seen_tu_ids: set[str] = set()
+    split_tool_frames = bool(existing.get("split_tool_frames")) if existing is not None else False
     if existing is not None:
         for prev_tu in existing.get("tool_uses", []):
             tu_id = prev_tu.get("id")
             if isinstance(tu_id, str) and tu_id:
                 seen_tu_ids.add(tu_id)
                 tool_uses.append(prev_tu)
+    had_prev_ids = bool(seen_tu_ids)
     has_id_blocks = any(isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") for b in content_blocks)
     if has_id_blocks:
         for b in content_blocks:
@@ -848,6 +850,8 @@ def _merge_claude_assistant_message(
                     if tu_id in seen_tu_ids:
                         tool_uses = [b if x.get("id") == tu_id else x for x in tool_uses]
                     else:
+                        if had_prev_ids:
+                            split_tool_frames = True
                         seen_tu_ids.add(tu_id)
                         tool_uses.append(b)
                 else:
@@ -860,7 +864,7 @@ def _merge_claude_assistant_message(
             tool_uses = list(existing.get("tool_uses", []))
 
     usage_dict = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-    store[key] = {"usage": usage_dict, "tool_uses": tool_uses}
+    store[key] = {"usage": usage_dict, "tool_uses": tool_uses, "split_tool_frames": split_tool_frames}
 
 
 def _collect_claude_assistant_totals(
@@ -915,8 +919,8 @@ def _sum_claude_model_usage(
     tool: str,
     pricing_override: dict[str, float] | None,
     custom_pricing_catalog: dict[str, dict[str, float]] | None,
-) -> tuple[int, int, int, int, int, int, float | None, float, bool]:
-    entries: list[tuple[str, int, int, int, int, int, int, float | None]] = []
+) -> tuple[int, int, int, int, int, int, float | None, float, bool, bool]:
+    entries: list[tuple[str, int, int, int, int, int, int, float | None, bool]] = []
     for sub_model, sub_raw in model_usage.items():
         if not isinstance(sub_raw, dict):
             continue
@@ -924,11 +928,13 @@ def _sum_claude_model_usage(
             sub_raw, tool=tool
         )
         sub_cost = _safe_nonneg_float(sub_raw.get("costUSD"))
+        sub_basis = str(sub_raw.get("costBasis") or "").strip().lower()
+        sub_reliable = sub_cost is not None and sub_basis != "unknown" and _is_anthropic_model(str(sub_model))
         if has_u or sub_cost is not None:
-            entries.append((str(sub_model), u_in, u_cr, u_cw, u_c1h, u_out, u_think, sub_cost))
+            entries.append((str(sub_model), u_in, u_cr, u_cw, u_c1h, u_out, u_think, sub_cost, sub_reliable))
 
     if not entries:
-        return (0, 0, 0, 0, 0, 0, None, 0.0, False)
+        return (0, 0, 0, 0, 0, 0, None, 0.0, False, True)
 
     # Route result.usage.cache_creation.ephemeral_1h_input_tokens onto matching primary entries
     c1h_allocs = [e[4] for e in entries]
@@ -969,10 +975,11 @@ def _sum_claude_model_usage(
     tot_out = sum(e[5] for e in entries)
     tot_think = sum(e[6] for e in entries)
 
+    provider_cost_reliable = all(e[8] for e in entries)
     provider_costs = [e[7] for e in entries]
     provider_cost_sum = (
         sum(c for c in provider_costs if c is not None)
-        if all(c is not None for c in provider_costs)
+        if provider_cost_reliable and all(c is not None for c in provider_costs)
         else None
     )
     computed_submodel_cost = sum(
@@ -999,6 +1006,7 @@ def _sum_claude_model_usage(
         provider_cost_sum,
         computed_submodel_cost,
         True,
+        provider_cost_reliable,
     )
 
 
@@ -1317,6 +1325,7 @@ def parse_agent_telemetry(
                 mu_provider_sum,
                 mu_computed_cost,
                 mu_has,
+                mu_provider_reliable,
             ) = _sum_claude_model_usage(
                 res_model_usage,
                 primary_model=model,
@@ -1325,6 +1334,9 @@ def parse_agent_telemetry(
                 pricing_override=pricing_override,
                 custom_pricing_catalog=custom_pricing_catalog,
             )
+            if not mu_provider_reliable:
+                # Claude Code sets costBasis="unknown" on LiteLLM non-Anthropic models and falls back to Opus rates.
+                provider_total_cost = None
             if mu_has:
                 s_uncached += mu_in
                 s_cache_read += mu_cr
@@ -1333,10 +1345,12 @@ def parse_agent_telemetry(
                 s_out += mu_out
                 s_think += mu_think
                 s_has_usage = True
-                if provider_total_cost is None and mu_provider_sum is not None:
+                if mu_provider_reliable and provider_total_cost is None and mu_provider_sum is not None:
                     provider_total_cost = mu_provider_sum
                 custom_submodel_cost_usd = mu_computed_cost
         elif res_u_tuple[6]:
+            if not _is_anthropic_model(model):
+                provider_total_cost = None
             s_uncached += res_u_tuple[0]
             s_cache_read += res_u_tuple[1]
             s_cache_create += res_u_tuple[2]
@@ -1345,6 +1359,8 @@ def parse_agent_telemetry(
             s_think += res_u_tuple[5]
             s_has_usage = True
         elif claude_assistant_msgs:
+            if not _is_anthropic_model(model):
+                provider_total_cost = None
             # Result lacked usage/modelUsage: fall back to deduplicated assistant stream
             ca_in, ca_cr, ca_cw, ca_c1h, ca_out, ca_think, ca_has = _collect_claude_assistant_totals(
                 claude_assistant_msgs,
@@ -1363,6 +1379,11 @@ def parse_agent_telemetry(
                 s_out += ca_out
                 s_think += ca_think
                 s_has_usage = True
+
+    if claude_assistant_msgs and any(
+        bool(entry.get("split_tool_frames")) for entry in claude_assistant_msgs.values()
+    ):
+        total_turns = len(claude_assistant_msgs)
 
     # Finalize Codex turn.completed cumulative guard
     if codex_turn_snaps:

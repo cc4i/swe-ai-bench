@@ -23,12 +23,17 @@ mkdir -p "$CREDS_DIR/.codex" "$CREDS_DIR/$DOT_GEMINI" "$CREDS_DIR/$DOT_GEMINI/an
 chmod 0700 "$CREDS_DIR/.codex" "$CREDS_DIR/$DOT_GEMINI" "$CREDS_DIR/$DOT_GEMINI/antigravity-cli"
 
 export HOME="$CREDS_DIR"
-export CODEX_HOME="$CREDS_DIR/.codex"
 
 if [ -n "${SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON:-}" ]; then
   _mat_exports="$(python3 -m swe_ai_bench.cloud_schemas --materialize-env)"
   eval "$_mat_exports"
   unset _mat_exports
+fi
+
+if [ "${SWE_AI_BENCH_CREDENTIAL_HARNESS:-${SWE_AI_BENCH_HARNESS:-}}" = "codex" ]; then
+  export CODEX_HOME="$CREDS_DIR/.codex"
+else
+  unset CODEX_HOME
 fi
 
 if [ "${SWE_AI_BENCH_CREDENTIAL_HARNESS:-}" = "claude" ] && [ "${SWE_AI_BENCH_CREDENTIAL_MODE:-}" = "oauth-token" ]; then

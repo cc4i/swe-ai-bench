@@ -1,0 +1,24 @@
+{
+  "short_id": "TASK-004",
+  "title": "fix(sandbox): strip inherited GIT_* hook env vars in WorktreeSandbox and GitTaskMiner",
+  "difficulty": "Hard",
+  "effort_score": 50,
+  "effective_src_lines": 38,
+  "recommended_timeout_seconds": 900,
+  "summary": "fix(sandbox): strip inherited GIT_* hook env vars in WorktreeSandbox and GitTaskMiner",
+  "criteria": "Pass tests in tests/test_sandbox_and_miner.py (exit code 0, 0 regressions).",
+  "files": "src/swe_ai_bench/miner.py, src/swe_ai_bench/sandbox.py",
+  "category": "bugfix",
+  "commit_sha": "a3890de01e998a8be48fc4802e0c60b07492ce3f",
+  "verified": true,
+  "warnings": [
+    "sparse_commit_message"
+  ],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "synthesized",
+  "prompt_synthesizer": "antigravity:gemini-4-neon-high",
+  "task_origin": "commit",
+  "parent_commit": null,
+  "slicer_model": null
+}

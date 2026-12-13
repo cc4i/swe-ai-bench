@@ -1,0 +1,133 @@
+diff --git a/internal/tui/overlay.go b/internal/tui/overlay.go
+index 1815246..3b8f863 100644
+--- a/internal/tui/overlay.go
++++ b/internal/tui/overlay.go
+@@ -94,11 +94,11 @@ func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, t
+ 	if width >= 12 && height >= 5 {
+ 		innerW = width - 2
+ 	}
+-	bodyLines := buildHelpOverlayLines(km, version, theme, innerW, height)
++	bodyLines := buildHelpOverlayLines(km, theme, innerW)
+ 
+ 	return renderOverlayBox(
+ 		"Keyboard Shortcuts (?)",
+-		"Mode-aware zero-collision k9s + Kopilot keybindings",
++		helpOverlaySubtitle(version),
+ 		bodyLines,
+ 		"j/k PgUp/PgDn g/G scroll | ? / Esc / q close",
+ 		scrollOffset,
+@@ -108,7 +108,13 @@ func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, t
+ 	)
+ }
+ 
+-func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, height int) []string {
++// helpOverlaySubtitle carries the sanitized version and credit as plain text (no logo card).
++func helpOverlaySubtitle(version string) string {
++	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
++	return fmt.Sprintf("kais %s %s · Mode-aware zero-collision k9s + Kopilot keybindings", ver, BrandCredit)
++}
++
++func buildHelpOverlayLines(km KeyMap, theme Theme, innerW int) []string {
+ 	sections := HelpSections(km)
+ 	leftLines := make([]string, 0, 48)
+ 	for i, sec := range sections {
+@@ -125,12 +131,7 @@ func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, heigh
+ 	if innerW >= 92 {
+ 		rightW := min(max(innerW-54, 34), 40)
+ 		leftW := innerW - rightW - 2
+-		var rightLines []string
+-		if height >= 18 {
+-			rightLines = append(rightLines, renderKaisLogo(theme, version, min(rightW, 38))...)
+-			rightLines = append(rightLines, "")
+-		}
+-		rightLines = append(rightLines, RenderHelpCommands(theme, rightW, 0)...)
++		rightLines := RenderHelpCommands(theme, rightW, 0)
+ 
+ 		totalRows := max(len(leftLines), len(rightLines))
+ 		bodyLines := make([]string, totalRows)
+@@ -150,23 +151,6 @@ func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, heigh
+ 	}
+ 
+ 	bodyLines := leftLines
+-	if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
+-		logo := renderKaisLogo(theme, version, 38)
+-		if len(logo) > 0 && len(logo) <= len(bodyLines) {
+-			leftW := innerW - 40
+-			for i, lLine := range logo {
+-				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+-			}
+-		}
+-	} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
+-		logo := renderKaisLogo(theme, version, 32)
+-		if len(logo) > 0 && len(logo) <= len(bodyLines) {
+-			leftW := innerW - 34
+-			for i, lLine := range logo {
+-				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+-			}
+-		}
+-	}
+ 	if cmdLines := RenderHelpCommands(theme, innerW, 0); len(cmdLines) > 0 {
+ 		bodyLines = append(bodyLines, "")
+ 		bodyLines = append(bodyLines, cmdLines...)
+diff --git a/internal/tui/overlay_model.go b/internal/tui/overlay_model.go
+index 3d57425..4e404ae 100644
+--- a/internal/tui/overlay_model.go
++++ b/internal/tui/overlay_model.go
+@@ -193,9 +193,9 @@ func (o *OverlayModel) ensurePrepared(km KeyMap, ws engine.WorkspaceState, redMo
+ 		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | / search | Esc / Ctrl-V / q close"
+ 	case OverlayHelp:
+ 		o.preparedTitle = "Keyboard Shortcuts (?)"
+-		o.preparedSubtitle = "Mode-aware zero-collision k9s + Kopilot keybindings"
++		o.preparedSubtitle = helpOverlaySubtitle(version)
+ 		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | / search | ? / Esc / q close"
+-		rawBodyLines = buildHelpOverlayLines(km, version, theme, innerW, height)
++		rawBodyLines = buildHelpOverlayLines(km, theme, innerW)
+ 	}
+ 
+ 	q := strings.TrimSpace(o.searchQuery)
+diff --git a/internal/tui/views.go b/internal/tui/views.go
+index 5b58fc7..7d51429 100644
+--- a/internal/tui/views.go
++++ b/internal/tui/views.go
+@@ -2599,41 +2599,6 @@ func renderKaisHeaderLogo(theme Theme, version, bgHex string) ([3]string, int) {
+ 	return rawLines, logoW
+ }
+ 
+-func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
+-	if maxWidth < 19 {
+-		return nil
+-	}
+-	pal := theme.Palette()
+-	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
+-	raw := []string{
+-		"█ ▄▀  ▄▀▄  ▀█▀  ▄▀▀",
+-		"██▄   █▀█   █   ▀▀▄",
+-		"█  █  █ █  ▄█▄  ▄▄▀",
+-	}
+-	if maxWidth >= 36 {
+-		raw[1] += "  " + ver
+-		raw[2] += "  " + BrandCredit
+-	} else if maxWidth >= 28 {
+-		raw[2] += "  " + BrandCredit
+-	}
+-	colors := []string{theme.TitleFg, theme.BorderFocus, pal.AccentCyan}
+-	styled := make([]string, len(raw))
+-	for i, line := range raw {
+-		styled[i] = lipgloss.NewStyle().Foreground(lipgloss.Color(colors[i])).Bold(true).Render(line)
+-	}
+-	if maxWidth >= 28 {
+-		title := ""
+-		if maxWidth < 36 {
+-			title = ver
+-		}
+-		return renderBoxCard(title, styled, theme.TitleFg, theme, min(maxWidth, 38))
+-	}
+-	for i := range styled {
+-		styled[i] = clipToWidth(styled[i], maxWidth)
+-	}
+-	return styled
+-}
+-
+ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+ 	return slicePreparedCanvas(prepareLogAnomaly(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+ }

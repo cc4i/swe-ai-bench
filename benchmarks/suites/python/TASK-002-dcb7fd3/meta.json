@@ -1,0 +1,24 @@
+{
+  "short_id": "TASK-002",
+  "title": "fix(telemetry): require positive step schema before suppressing stderr hook_denials",
+  "difficulty": "Easy",
+  "effort_score": 4,
+  "effective_src_lines": 10,
+  "recommended_timeout_seconds": 300,
+  "summary": "fix(telemetry): require positive step schema before suppressing stderr hook_denials",
+  "criteria": "Pass tests in tests/test_telemetry_v16.py (exit code 0, 0 regressions).",
+  "files": "src/swe_ai_bench/telemetry.py",
+  "category": "bugfix",
+  "commit_sha": "dcb7fd38c4f925c0e3b8664e88254e6c85e7e9d0",
+  "verified": true,
+  "warnings": [
+    "sparse_commit_message"
+  ],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "synthesized",
+  "prompt_synthesizer": "antigravity:gemini-4-neon-high",
+  "task_origin": "commit",
+  "parent_commit": null,
+  "slicer_model": null
+}

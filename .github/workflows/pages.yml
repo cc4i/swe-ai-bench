@@ -1,0 +1,113 @@
+name: Publish Leaderboard Pages Site
+
+on:
+  repository_dispatch:
+    types: [leaderboard-ready]
+  workflow_dispatch:
+    inputs:
+      sweep_id:
+        description: "Optional specific sweep_id (^[a-z0-9_-]{8,64}$) to guarantee fetch before site build"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy Leaderboard GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Check GCP Secret Configuration
+        id: check-gcp
+        env:
+          GCP_WIF_PROVIDER: ${{ secrets.GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_BUCKET: ${{ secrets.GCP_BUCKET }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GCP_WIF_PROVIDER:-}" ] && [ -n "${GCP_SERVICE_ACCOUNT:-}" ] && [ -n "${GCP_PROJECT_ID:-}" ] && [ -n "${GCP_BUCKET:-}" ]; then
+            echo "gcp_configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gcp_configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip When GCP Secrets Are Unconfigured
+        if: steps.check-gcp.outputs.gcp_configured != 'true'
+        run: echo "GCP secrets are not configured; skipping GitHub Pages build."
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud CLI
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Validate Dispatch Payload & Fetch GCS Snapshots
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        env:
+          GCP_BUCKET: ${{ secrets.GCP_BUCKET }}
+          DISPATCH_SWEEP_ID: ${{ github.event.client_payload.sweep_id || inputs.sweep_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./snapshots
+          BUCKET_NAME="${GCP_BUCKET#gs://}"
+          if [ -n "${DISPATCH_SWEEP_ID:-}" ]; then
+            if ! [[ "$DISPATCH_SWEEP_ID" =~ ^[a-z0-9_-]{8,64}$ ]]; then
+              echo "::error::Invalid DISPATCH_SWEEP_ID format"
+              exit 2
+            fi
+          fi
+          gcloud storage cp "gs://${BUCKET_NAME}/leaderboard/snapshots/*.json" ./snapshots/ || true
+          if [ -n "${DISPATCH_SWEEP_ID:-}" ]; then
+            gcloud storage cp \
+              "gs://${BUCKET_NAME}/leaderboard/snapshots/${DISPATCH_SWEEP_ID}.json" \
+              "./snapshots/${DISPATCH_SWEEP_ID}.json"
+          fi
+
+      - name: Build Static Site Assets
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        run: |
+          PYTHONPATH=src python3 -m swe_ai_bench site build \
+            --snapshots-dir ./snapshots \
+            --output-dir ./_site
+
+      - name: Setup GitHub Pages
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages Artifact
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+      - name: Deploy GitHub Pages
+        id: deployment
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: actions/deploy-pages@v4
