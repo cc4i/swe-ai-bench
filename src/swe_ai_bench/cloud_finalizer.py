@@ -219,7 +219,7 @@ def run_finalizer(
                     continue
                 raise
 
-        dedup_records: dict[tuple[str, str, int], tuple[BenchmarkRunRecord, str]] = {}
+        dedup_records: dict[tuple[str, str, str, int], tuple[str, BenchmarkRunRecord, str]] = {}
         for shard_id in manifest.shard_ids:
             try:
                 raw_bytes = gcs.download_bytes(
@@ -234,19 +234,19 @@ def run_finalizer(
                 if not line.strip():
                     continue
                 rec = BenchmarkRunRecord.from_dict(json.loads(line))
-                slot = (rec.meta.task, rec.meta.config_id, rec.meta.trial_index)
-                dedup_records[slot] = (rec, shard_id)
+                lang = _infer_language(
+                    shard_manifest=shard_manifests.get(shard_id),
+                    rec=rec,
+                    manifest=manifest,
+                )
+                slot = (lang, rec.meta.task, rec.meta.config_id, rec.meta.trial_index)
+                dedup_records[slot] = (lang, rec, shard_id)
 
         if not dedup_records:
             raise RuntimeError("No valid shard results found across any worker shard")
 
         grouped: dict[tuple[str, str], list[tuple[BenchmarkRunRecord, str]]] = defaultdict(list)
-        for rec, shard_id in dedup_records.values():
-            lang = _infer_language(
-                shard_manifest=shard_manifests.get(shard_id),
-                rec=rec,
-                manifest=manifest,
-            )
+        for lang, rec, shard_id in dedup_records.values():
             grouped[(lang, rec.meta.config_id)].append((rec, shard_id))
 
         entries: list[LeaderboardEntry] = []

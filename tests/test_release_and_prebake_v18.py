@@ -138,6 +138,14 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
             self.assertIn(required, text)
         self.assertNotIn("$(id -u)", text)
         self.assertNotIn("/usr/local/bin/entrypoint.sh env SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON=", text)
+        self.assertIn("printf '%s' \"$CLI_VER\"", text)
+        self.assertIn("CUSTOM_IMAGE_TAG", text)
+        self.assertIn("RELEASE_TAG", text)
+        self.assertIn("|| 'false'", text)
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("swe_ai_bench-*.whl", readme_text)
+        self.assertIn("swe_ai_bench-1.8.0-py3-none-any.whl", readme_text)
+        self.assertNotIn("swe-ai-bench-*.whl", readme_text)
 
     def test_release_notes_gemini_fallback_and_scrubber(self) -> None:
         rn_path = SCRIPTS_DIR / "release_notes.py"
@@ -456,13 +464,39 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(auth == "Bearer tok-123" for _, auth in calls))
 
-        # Non-docker.pkg.dev hosts rejected fail-closed
+        # Non-docker.pkg.dev hosts and single-segment AR URIs rejected fail-closed
         with self.assertRaises(ValueError):
             chv._fetch_ar_oci_config(
                 "evil.example.com/demo-proj/swe-ai-bench/harness-claude:latest",
                 token="tok-123",
                 http_get=fake_http_get,
             )
+        with self.assertRaises(ValueError):
+            chv._parse_ar_image_uri("us-central1-docker.pkg.dev/orphan:latest")
+
+        # Malformed digest rejected fail-closed and subprocess.run enforces HTTP_TIMEOUT_S
+        with patch.object(
+            chv.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["gcloud"], 0, stdout="tok-123\n", stderr=""),
+        ) as mock_sub:
+            chv._fetch_ar_oci_config(
+                "us-central1-docker.pkg.dev/demo-proj/swe-ai-bench/harness-claude:latest",
+                http_get=fake_http_get,
+            )
+            self.assertEqual(mock_sub.call_args.kwargs.get("timeout"), chv.HTTP_TIMEOUT_S)
+
+        with self.assertRaises(ValueError):
+            chv._parse_npm_version(b'{"version": "1.0.0\\nmalicious: true"}')
+        with self.assertRaises(ValueError):
+            chv._parse_agy_version(b'{"version": "1.0.0 rm -rf /"}')
+        with patch.object(
+            chv.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["gcloud"], 0, stdout="{}", stderr=""),
+        ) as mock_desc:
+            chv.describe_ar_oci_version("us-central1-docker.pkg.dev/demo-proj/swe-ai-bench/harness-claude:latest")
+            self.assertEqual(mock_desc.call_args.kwargs.get("timeout"), chv.HTTP_TIMEOUT_S)
 
     def test_check_harness_versions_agy_bootstrap_manifest_resolution(self) -> None:
         chv = _load_script_module("check_harness_versions_agy_test", SCRIPTS_DIR / "check_harness_versions.py")

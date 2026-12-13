@@ -334,6 +334,8 @@ def _hydrate_pre_agent_caches(
                         work_dir=work_dir,
                         cache_runner_fn=cache_runner_fn,
                     )
+                    if (checkout_dir / "node_modules").is_dir() and not (repo_dir / "node_modules").exists():
+                        shutil.move(str(checkout_dir / "node_modules"), str(repo_dir / "node_modules"))
 
             # 3. go (go.sum -> GOMODCACHE)
             go_sum = checkout_dir / "go.sum"
@@ -633,6 +635,7 @@ def run_worker(
 
     manifest: ShardManifest | None = None
     harness_version: str | None = None
+    incremental_records: list[BenchmarkRunRecord] = []
     litellm_proc: Any = None
     saved_env_keys: dict[str, str | None] = {}
     tasks_total = 1
@@ -758,7 +761,6 @@ def run_worker(
         output_dir.mkdir(parents=True, exist_ok=True)
         jsonl_path = output_dir / "results.jsonl"
         incremental_lock = threading.Lock()
-        incremental_records: list[BenchmarkRunRecord] = []
         uploaded_artifact_dirs: set[str] = set()
 
         orch = orchestrator_cls(
@@ -883,8 +885,8 @@ def run_worker(
                     cloud_build_id=cloud_build_id,
                     state="FAILED",
                     tasks_total=tasks_total,
-                    tasks_completed=0,
-                    tasks_passed=0,
+                    tasks_completed=len(incremental_records),
+                    tasks_passed=sum(1 for r in incremental_records if r.correctness.pass_at_1),
                     harness_version=harness_version,
                     error=f"{type(exc).__name__}: {exc}",
                 )

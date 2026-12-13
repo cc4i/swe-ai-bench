@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import time
 from typing import Any
+import urllib.parse
 
 from swe_ai_bench import __version__
 from swe_ai_bench.cloud_schemas import (
@@ -151,6 +152,27 @@ def _validate_image_uri(image: str, ctx: str = "image") -> str:
     cleaned = image.strip()
     if not cleaned or len(cleaned) > 256 or not _IMAGE_URI_RE.fullmatch(cleaned) or ".." in cleaned:
         raise CloudValidationError(f"Invalid {ctx}: {image!r}")
+    return cleaned
+
+
+def _validate_suite_repo_url(repo_url: str) -> str:
+    cleaned = repo_url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise CloudValidationError(f"Invalid suite repo_url: {repo_url!r}")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "github.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+    ):
+        raise CloudValidationError(
+            f"Suite repo_url must use https://github.com/<owner>/<repo> without credentials (SEC-11): {repo_url!r}"
+        )
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if len(path_parts) < 2 or any(part in (".", "..") for part in path_parts) or parsed.query or parsed.fragment:
+        raise CloudValidationError(f"Invalid suite repo_url path: {repo_url!r}")
     return cleaned
 
 
@@ -693,6 +715,16 @@ def cloud_auth_set(
     return 0
 
 
+def _missing_secret_remediation(secret_name: str, remediation_harness: str, cloud_project: str) -> str:
+    if secret_name == DEFAULT_DISPATCH_SECRET:
+        return (
+            f"Run: gcloud secrets create {DEFAULT_DISPATCH_SECRET} --project {cloud_project} "
+            f"--replication-policy=automatic && printf '%s' \"$GH_DISPATCH_TOKEN\" | "
+            f"gcloud secrets versions add {DEFAULT_DISPATCH_SECRET} --data-file=- --project {cloud_project}"
+        )
+    return f"Run: swe-ai-bench cloud auth set {remediation_harness} --mode api-key --cloud-project {cloud_project}"
+
+
 def _verify_single_secret_ready(
     *,
     cloud_project: str,
@@ -709,7 +741,7 @@ def _verify_single_secret_ready(
         return (
             False,
             f"Secret '{secret_name}' missing in project '{cloud_project}'. "
-            f"Run: swe-ai-bench cloud auth set {remediation_harness} --mode api-key --cloud-project {cloud_project}",
+            + _missing_secret_remediation(secret_name, remediation_harness, cloud_project),
         )
 
     vers = _run_gcloud(
@@ -737,7 +769,7 @@ def _verify_single_secret_ready(
         return (
             False,
             f"Secret '{secret_name}' has no ENABLED version. "
-            f"Run: swe-ai-bench cloud auth set {remediation_harness} --mode api-key --cloud-project {cloud_project}",
+            + _missing_secret_remediation(secret_name, remediation_harness, cloud_project),
         )
 
     member = f"serviceAccount:{sa}"
@@ -875,7 +907,7 @@ def cloud_auth_revoke(
             "--project",
             proj,
             "--filter=state!=DESTROYED",
-            "--format=value(name)",
+            "--format=value(name.basename())",
         ],
         timeout=60,
     )
@@ -884,16 +916,20 @@ def cloud_auth_revoke(
             f"Failed to list versions for secret '{sec}': {listed.stderr.strip()}"
         )
     versions = [ln.strip() for ln in listed.stdout.splitlines() if ln.strip()]
+    revoked_count = 0
     for ver in versions:
-        if not ver.isdigit():
-            continue
+        ver_id = ver.rsplit("/", 1)[-1]
+        if not ver_id.isdigit():
+            raise CloudRuntimeError(
+                f"Unexpected Secret Manager version identifier for '{sec}': {ver!r}"
+            )
         des = _run_gcloud(
             [
                 "gcloud",
                 "secrets",
                 "versions",
                 "destroy",
-                ver,
+                ver_id,
                 f"--secret={sec}",
                 "--project",
                 proj,
@@ -903,9 +939,10 @@ def cloud_auth_revoke(
         )
         if des.returncode != 0:
             raise CloudRuntimeError(
-                f"Failed to destroy version {ver} of secret '{sec}': {des.stderr.strip()}"
+                f"Failed to destroy version {ver_id} of secret '{sec}': {des.stderr.strip()}"
             )
-    print(f"Revoked {len(versions)} version(s) of Secret Manager secret '{sec}' (project={proj}).")
+        revoked_count += 1
+    print(f"Revoked {revoked_count} version(s) of Secret Manager secret '{sec}' (project={proj}).")
     return 0
 
 
@@ -1658,7 +1695,7 @@ def run_cloud_build(
                 test_cmd=test_cmd,
                 lint_cmd=lint_cmd,
                 sandbox_isolation=sandbox_isolation,
-                isolate_global_config=True if isolate_global_config else True,
+                isolate_global_config=True,  # Spec §3.4.A.4 enforces isolated global agent config remotely
                 timeout_s=max(3600, len(chunk) * repeats * eff_timeout_s + 600),
             )
             shard_plans.append((manifest, cb_cfg))
@@ -1986,7 +2023,7 @@ def cloud_prebake(
             )
             smoke_cmd = (
                 "id -u | grep -qx 1000 && swe-ai-bench --version && "
-                "rg --version >/dev/null && fd --version >/dev/null && jq --version >/dev/null && "
+                "command -v lsof >/dev/null && rg --version >/dev/null && fd --version >/dev/null && jq --version >/dev/null && "
                 "make --version >/dev/null && go version >/dev/null && uv --version >/dev/null && mise --version >/dev/null && "
                 + harness_check
             )
@@ -2033,8 +2070,15 @@ def cloud_prebake(
                     },
                     {
                         "name": target_image,
-                        "env": [f"SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON={cred_env_json}"],
-                        "args": ["python3", "-c", cred_probe],
+                        "entrypoint": "bash",
+                        "args": [
+                            "-ec",
+                            (
+                                f"SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON={shlex.quote(cred_env_json)} "
+                                f"/usr/local/bin/entrypoint.sh python3 -c {shlex.quote(cred_probe)} && "
+                                "test ! -d /dev/shm/swe-ai-bench-creds"
+                            ),
+                        ],
                     },
                 ],
                 "images": [target_image],
@@ -2305,6 +2349,7 @@ def cloud_merge(
         raise CloudRuntimeError(f"No shard results.jsonl files found under {results_prefix}.")
 
     merged_by_key: dict[tuple[str, str, int], BenchmarkRunRecord] = {}
+    shard_ids_by_key: dict[tuple[str, str, int], list[str]] = {}
 
     # Load any existing local hybrid results.jsonl first
     local_jsonl = out_dir / "results.jsonl"
@@ -2320,9 +2365,11 @@ def cloud_merge(
             cp_res = _run_gcloud(["gcloud", "storage", "cp", uri, str(dst)], timeout=120)
             if cp_res.returncode != 0:
                 raise CloudRuntimeError(f"Failed to download {uri}: {cp_res.stderr.strip()}")
+            shard_id = Path(uri).stem
             for rec in load_records_from_jsonl(dst):
                 key = (rec.meta.task, rec.meta.config_id, rec.meta.trial_index)
                 merged_by_key[key] = rec
+                shard_ids_by_key.setdefault(key, []).append(shard_id)
 
     if include_artifacts:
         runs_root = (out_dir / "runs").resolve()
@@ -2352,6 +2399,20 @@ def cloud_merge(
                     raise CloudRuntimeError(
                         f"Failed to download artifact {obj_uri}: {cp_art.stderr.strip()}"
                     )
+        for key, rec in merged_by_key.items():
+            cand_sids = shard_ids_by_key.get(key) or []
+            if cand_sids and rec.meta.artifact_dir:
+                raw_leaf = Path(rec.meta.artifact_dir).name
+                if raw_leaf:
+                    matched_sid = next(
+                        (sid for sid in reversed(cand_sids) if (runs_root / sid / raw_leaf).is_dir()),
+                        None,
+                    )
+                    if matched_sid is not None:
+                        merged_by_key[key] = replace(
+                            rec,
+                            meta=replace(rec.meta, artifact_dir=f"runs/{matched_sid}/{raw_leaf}"),
+                        )
 
     ordered_records = list(merged_by_key.values())
     task_catalog = load_task_catalog(tasks_dir)
@@ -2394,6 +2455,8 @@ def _load_suite_manifest(suite_manifest_path: Path) -> list[dict[str, Any]]:
         tasks_dir_raw = item.get("tasks_dir")
         if not isinstance(tasks_dir_raw, str) or not tasks_dir_raw.strip():
             raise CloudValidationError(f"Suite #{idx} requires 'tasks_dir'.")
+        if item.get("repo_url") is not None:
+            _validate_suite_repo_url(str(item["repo_url"]))
         validated.append(dict(item))
     return validated
 
@@ -2520,12 +2583,11 @@ def cloud_leaderboard_run(
                 if not repo_path.is_absolute():
                     repo_path = (manifest_dir / repo_path).resolve()
             elif suite_obj.get("repo_url"):
-                repo_url = str(suite_obj["repo_url"]).strip()
-                if not repo_url.startswith("https://"):
-                    raise CloudValidationError(f"Suite repo_url must use https://: {repo_url!r}")
+                repo_url = _validate_suite_repo_url(str(suite_obj["repo_url"]))
                 repo_path = stage_dir / f"clone_{lang}_{suite_idx}"
                 clone_res = subprocess.run(
-                    ["git", "clone", repo_url, str(repo_path)],
+                    ["git", "clone", "--", repo_url, str(repo_path)],
+                    env=_clean_git_env(),
                     capture_output=True,
                     text=True,
                     shell=False,

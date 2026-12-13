@@ -37,8 +37,8 @@ flowchart LR
 
 ```bash
 # Download verified wheel / .zip release assets from GitHub Releases (v1.8.0+)
-gh release download v1.8.0 --repo cc4i/swe-ai-bench --pattern "swe-ai-bench-*.whl"
-uv pip install ./swe-ai-bench-1.8.0-py3-none-any.whl
+gh release download v1.8.0 --repo cc4i/swe-ai-bench --pattern "swe_ai_bench-*.whl"
+uv pip install ./swe_ai_bench-1.8.0-py3-none-any.whl
 swe-ai-bench --version
 
 # Editable install via pip (or inside an active virtualenv)

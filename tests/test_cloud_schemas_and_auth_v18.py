@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from email.message import Message
 import importlib.util
 import io
@@ -1130,7 +1131,7 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:4] == ["gcloud", "secrets", "versions", "list"]:
                 sec = cmd[4]
-                if "--format=value(name)" in cmd:
+                if "--format=value(name.basename())" in cmd or "--format=value(name)" in cmd:
                     vers = [v["name"] for v in stored_secrets.get(sec, {}).get("versions", []) if v["state"] != "DESTROYED"]
                     return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(vers) + "\n", stderr="")
                 enabled = [v for v in stored_secrets.get(sec, {}).get("versions", []) if v["state"] == "ENABLED"]
@@ -1143,7 +1144,7 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                 ver = cmd[4]
                 sec_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("--secret="))
                 for v in stored_secrets.get(sec_arg, {}).get("versions", []):
-                    if v["name"] == ver:
+                    if str(v["name"]).rsplit("/", 1)[-1] == ver:
                         v["state"] = "DESTROYED"
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if cmd[:3] == ["gcloud", "secrets", "get-iam-policy"]:
@@ -1529,9 +1530,44 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     2,
                 )
 
-            # 8. cloud auth revoke destroys versions, subsequent check exits 1
+            # 8. cloud auth revoke handles full GCP resource names and bare version numbers, and rejects garbage
+            stored_secrets["swe-ai-bench-auth-codex"]["versions"] = [
+                {"name": "projects/1234567890/secrets/swe-ai-bench-auth-codex/versions/1", "state": "ENABLED", "payload": "{}"},
+                {"name": "2", "state": "ENABLED", "payload": "{}"},
+            ]
+            destroy_calls_before = [c for c in gcloud_calls if c[:4] == ["gcloud", "secrets", "versions", "destroy"]]
             self.assertEqual(cli_main(["cloud", "auth", "revoke", "codex", "--cloud-project", "demo-proj-1"]), 0)
+            list_calls = [c for c in gcloud_calls if c[:4] == ["gcloud", "secrets", "versions", "list"] and c[4] == "swe-ai-bench-auth-codex"]
+            self.assertTrue(any("--format=value(name.basename())" in c for c in list_calls))
+            destroy_calls_after = [c for c in gcloud_calls if c[:4] == ["gcloud", "secrets", "versions", "destroy"]]
+            new_destroys = destroy_calls_after[len(destroy_calls_before) :]
+            self.assertEqual([c[4] for c in new_destroys], ["1", "2"])
             self.assertEqual(cli_main(["cloud", "auth", "check", "--harness", "codex", "--cloud-project", "demo-proj-1"]), 1)
+
+        def fake_bad_revoke_gcloud(cmd: list[str], **kwargs):
+            if cmd[:4] == ["gcloud", "secrets", "versions", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="not-a-numeric-version\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_bad_revoke_gcloud):
+            self.assertEqual(cli_main(["cloud", "auth", "revoke", "codex", "--cloud-project", "demo-proj-1"]), 1)
+
+        # Missing swe-ai-bench-gh-dispatch produces gcloud secrets create remediation (not cloud auth set claude)
+        from swe_ai_bench.cloud import DEFAULT_DISPATCH_SECRET, _verify_single_secret_ready
+
+        with patch(
+            "swe_ai_bench.cloud._run_gcloud",
+            return_value=subprocess.CompletedProcess(["gcloud"], 1, stdout="", stderr="NOT_FOUND"),
+        ):
+            ok_disp, msg_disp = _verify_single_secret_ready(
+                cloud_project="demo-proj-1",
+                secret_name=DEFAULT_DISPATCH_SECRET,
+                sa="1234567890@cloudbuild.gserviceaccount.com",
+                remediation_harness="claude",
+            )
+        self.assertFalse(ok_disp)
+        self.assertIn("gcloud secrets create swe-ai-bench-gh-dispatch", msg_disp)
+        self.assertNotIn("cloud auth set claude", msg_disp)
 
     def test_least_privilege_cloudbuild_payload_isolation(self) -> None:
         from swe_ai_bench.cloud import (
@@ -2071,10 +2107,11 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         harness_cfgs_txt = "\n".join(prebake_cfgs[1:])
         self.assertIn("id -u | grep -qx 1000", harness_cfgs_txt)
         self.assertNotIn("$(id -u)", harness_cfgs_txt)
-        for tool_bin in ("rg --version", "fd --version", "jq --version", "make --version", "go version", "uv --version", "mise --version"):
+        for tool_bin in ("command -v lsof >/dev/null", "rg --version", "fd --version", "jq --version", "make --version", "go version", "uv --version", "mise --version"):
             self.assertIn(tool_bin, harness_cfgs_txt)
         self.assertIn("SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON", harness_cfgs_txt)
         self.assertIn("/dev/shm/swe-ai-bench-creds", harness_cfgs_txt)
+        self.assertIn("test ! -d /dev/shm/swe-ai-bench-creds", harness_cfgs_txt)
         self.assertIn("SMOKE_CRED_CHECK", harness_cfgs_txt)
 
         # 2. cloud status --shard requires --cloud-project (exit 2)
@@ -2242,8 +2279,14 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         local_rec = _make_rec("TASK-001", "antigravity:m1", "antigravity", backend="local")
         (merge_out / "results.jsonl").write_text(local_rec.to_json() + "\n", encoding="utf-8")
 
-        remote_rec_1 = _make_rec("TASK-001", "claude:m1", "claude")
-        remote_rec_dup = _make_rec("TASK-001", "claude:m1", "claude")
+        remote_rec_1 = replace(
+            _make_rec("TASK-001", "claude:m1", "claude"),
+            meta=replace(_make_rec("TASK-001", "claude:m1", "claude").meta, artifact_dir="runs/run-1"),
+        )
+        remote_rec_dup = replace(
+            _make_rec("TASK-001", "claude:m1", "claude"),
+            meta=replace(_make_rec("TASK-001", "claude:m1", "claude").meta, artifact_dir="runs/run-1"),
+        )
 
         merge_calls: list[list[str]] = []
 
@@ -2304,6 +2347,9 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         merged_lines = [ln for ln in (merge_out / "results.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual(len(merged_lines), 2)  # deduped remote + 1 local hybrid
         self.assertTrue((merge_out / "runs" / "shard-0" / "run-1" / "stdout.log").is_file())
+        merged_recs = {json.loads(ln)["meta"]["config_id"]: json.loads(ln) for ln in merged_lines}
+        self.assertEqual(merged_recs["claude:m1"]["meta"]["artifact_dir"], "runs/shard-0/run-1")
+        self.assertTrue((merge_out / merged_recs["claude:m1"]["meta"]["artifact_dir"] / "stdout.log").is_file())
 
         # Path traversal in GCS artifact object name must be rejected
         def fake_traversal_gcloud(cmd: list[str], **kwargs):
@@ -2457,6 +2503,93 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
         ]
         self.assertEqual(len(lb_queued), 4)
         self.assertTrue(all(st["state"] == "QUEUED" and st["cloud_build_id"] for st in lb_queued))
+
+        # 5. cloud leaderboard-run rejects non-https://github.com repo_url (SEC-11) and cleans GIT_* on clone
+        for bad_url in (
+            "https://evil.example/org/repo.git",
+            "https://user:pass@github.com/org/repo.git",
+            "https://github.com/org/repo.git\n--upload-pack=evil",
+        ):
+            bad_manifest = self.tmp_dir / "bad_suites.json"
+            bad_manifest.write_text(
+                json.dumps({"suites": [{"language": "python", "repo_slug": "org/repo", "repo_url": bad_url, "tasks_dir": str(py_tasks)}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(
+                    [
+                        "cloud",
+                        "leaderboard-run",
+                        "--suite-manifest",
+                        str(bad_manifest),
+                        "--matrix",
+                        str(lb_matrix),
+                        "--cloud-project",
+                        "demo-proj-1",
+                        "--cloud-bucket",
+                        "demo-bkt-1",
+                        "--cloud-finalize-dispatch",
+                        "example-org/swe-ai-bench",
+                        "--cloud-dry-run",
+                    ]
+                ),
+                2,
+            )
+
+        valid_url_manifest = self.tmp_dir / "url_suites.json"
+        valid_url_manifest.write_text(
+            json.dumps(
+                {
+                    "suites": [
+                        {
+                            "language": "python",
+                            "repo_slug": "org/py-repo",
+                            "repo_url": "https://github.com/org/py-repo.git",
+                            "tasks_dir": str(py_tasks),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        clone_calls: list[tuple[list[str], dict[str, str]]] = []
+
+        real_subproc_run = subprocess.run
+
+        def fake_clone_subproc(cmd: list[str], **kwargs):
+            if cmd[:2] == ["git", "clone"]:
+                clone_calls.append((list(cmd), dict(kwargs.get("env") or {})))
+                dst = Path(cmd[-1])
+                shutil.copytree(py_repo, dst)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return real_subproc_run(cmd, **kwargs)
+
+        with (
+            patch.dict(os.environ, {"GIT_DIR": "/bogus/gitdir"}),
+            patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_lb_gcloud),
+            patch("swe_ai_bench.cloud.subprocess.run", side_effect=fake_clone_subproc),
+        ):
+            rc_url = cli_main(
+                [
+                    "cloud",
+                    "leaderboard-run",
+                    "--suite-manifest",
+                    str(valid_url_manifest),
+                    "--matrix",
+                    str(lb_matrix),
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--cloud-finalize-dispatch",
+                    "example-org/swe-ai-bench",
+                    "--cloud-dry-run",
+                ]
+            )
+        self.assertEqual(rc_url, 0)
+        self.assertEqual(len(clone_calls), 1)
+        self.assertEqual(clone_calls[0][0][:3], ["git", "clone", "--"])
+        self.assertNotIn("GIT_DIR", clone_calls[0][1])
 
 
 

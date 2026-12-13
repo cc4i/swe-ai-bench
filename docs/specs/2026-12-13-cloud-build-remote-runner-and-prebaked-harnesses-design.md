@@ -373,7 +373,7 @@ sequenceDiagram
 1. `MatrixEntry` (all new fields optional default `None`; permitted in `_ALLOWED_MATRIX_KEYS` in `cli.py`):
    - `image: str | None = None` — Explicit Artifact Registry image URI override (`1..256` chars); default `None` resolves `<cloud-registry>/harness-<harness>:latest` -> immutable `@sha256:...` digest for canonical harnesses (`claude`, `codex`, `agy`).
    - `machine_type: str | None = None` — Optional Cloud Build machine class override (validated against allowlist `{"E2_HIGHCPU_8", "E2_HIGHCPU_32", "N1_HIGHCPU_8", "N1_HIGHCPU_32", "E2_MEDIUM"}`), overriding CLI `--cloud-machine-type`.
-    "cloud_secret": "Optional Secret Manager secret name (`^[A-Za-z0-9_-]{1,255}$`), overriding `swe-ai-bench-auth-<harness>`.",
+   - `cloud_secret: str | None = None` — Optional Secret Manager secret name (`^[A-Za-z0-9_-]{1,255}$`), overriding `swe-ai-bench-auth-<harness>`.
    - Sandbox auth allowlist alignment (`src/swe_ai_bench/sandbox.py`): add `.gemini/antigravity-cli/settings.json` to `_AGY_ALLOWLISTED_AUTH_FILES` so `IsolatedGlobalAgentEnv` preserves it when `isolate_global_config=True` in local and Cloud Build `agy` `api-key` runs.
 2. `RunMeta` (additive optional defaults preserving legacy `results.jsonl` decoding; `HARNESS_SCHEMA_VERSION` `"2026-12-12.v1.6"` in `src/swe_ai_bench/runner.py` remains unchanged for local runs to preserve local resume cache compatibility):
    - `execution_backend: str = "local"` (`"local" | "cloud-build"`)
@@ -405,7 +405,7 @@ sequenceDiagram
         "type": "object",
         "properties": {
           "rel_path": { "type": "string", "minLength": 1, "maxLength": 128 },
-          "content_b64": { "type": "string", "minLength": 1, "maxLength": 65536 },
+          "content_b64": { "type": "string", "minLength": 0, "maxLength": 65536 },
           "mode_octal": { "type": "string", "const": "0600" }
         },
         "required": ["rel_path", "content_b64", "mode_octal"],

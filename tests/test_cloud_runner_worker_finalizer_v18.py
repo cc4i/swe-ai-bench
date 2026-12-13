@@ -308,6 +308,7 @@ class TestCloudWorkerV18(unittest.TestCase):
 
     def test_pre_agent_cache_hydration_and_post_agent_immutability(self) -> None:
         from swe_ai_bench import cloud_worker
+        from swe_ai_bench.sandbox import WorktreeSandbox
 
         lockfiles = {
             "uv.lock": "version = 1\n",
@@ -356,8 +357,15 @@ class TestCloudWorkerV18(unittest.TestCase):
         def _make_orch(*, repo_path: Path, output_dir: Path, **kwargs):
             # Capture cache uploads already performed before any agent runs
             observed_uploads_before_agent.extend(obj for _, obj, _ in gcs.uploads if obj.startswith("caches/deps/"))
-            # Verify python-uv cache was restored into repo_path/.venv
+            # Verify python-uv (.venv) and node-npm (node_modules on miss) were placed in repo_path
+            # and exposed cleanly via WorktreeSandbox without polluting capture_diff_stats()
             self.assertTrue((repo_path / ".venv" / "pyvenv.cfg").is_file())
+            self.assertTrue((repo_path / "node_modules" / "mod.js").is_file())
+            with WorktreeSandbox(repo_path=repo_path, base_commit=base_sha) as sb:
+                self.assertTrue((sb.worktree_path / "node_modules").is_symlink())
+                self.assertTrue((sb.worktree_path / "node_modules" / "mod.js").is_file())
+                diff_stats = sb.capture_diff_stats()
+                self.assertEqual(diff_stats["lines_added"], 0)
             orch = MagicMock()
             rec = _make_record(pass_at_1=False, failure_reason="test_failed")
 
@@ -780,6 +788,83 @@ class TestCloudFinalizerV18(unittest.TestCase):
             client_payload={"sweep_id": fin_manifest.sweep_id},
         )
 
+    def test_finalizer_preserves_colliding_task_ids_across_languages(self) -> None:
+        from swe_ai_bench import cloud_finalizer
+
+        fin_manifest = self._manifest()
+        gcs = _FakeGcsClient()
+        gcs.put_json(fin_manifest.gcs_bucket, f"{fin_manifest.gcs_prefix}/inputs/finalizer.json", fin_manifest.to_dict())
+
+        py_shard = ShardManifest(
+            schema_version="1",
+            sweep_id=fin_manifest.sweep_id,
+            shard_id="shard-py-claude",
+            config_id="claude:opus-5.5-high",
+            harness="claude",
+            matrix_entry={"tool": "claude-code", "model": "opus-5.5-high"},
+            task_ids=["TASK-001"],
+            gcs_bucket=fin_manifest.gcs_bucket,
+            gcs_prefix=fin_manifest.gcs_prefix,
+            repo_bundle_rel="inputs/suites/python/repo.bundle",
+            tasks_archive_rel="inputs/suites/python/tasks.tar.gz",
+            cloud_machine_type="E2_HIGHCPU_8",
+            harness_image="us-central1-docker.pkg.dev/p/r/harness-claude@sha256:1111",
+            artifacts_mode="minimal",
+            repeats=1,
+            timeout_s=300,
+            verify_timeout_s=120,
+            language="python",
+            suite_id="python",
+        )
+        go_shard = ShardManifest(
+            schema_version="1",
+            sweep_id=fin_manifest.sweep_id,
+            shard_id="shard-go-agy",
+            config_id="claude:opus-5.5-high",
+            harness="claude",
+            matrix_entry={"tool": "claude-code", "model": "opus-5.5-high"},
+            task_ids=["TASK-001"],
+            gcs_bucket=fin_manifest.gcs_bucket,
+            gcs_prefix=fin_manifest.gcs_prefix,
+            repo_bundle_rel="inputs/suites/go/repo.bundle",
+            tasks_archive_rel="inputs/suites/go/tasks.tar.gz",
+            cloud_machine_type="E2_HIGHCPU_8",
+            harness_image="us-central1-docker.pkg.dev/p/r/harness-claude@sha256:1111",
+            artifacts_mode="minimal",
+            repeats=1,
+            timeout_s=300,
+            verify_timeout_s=120,
+            language="go",
+            suite_id="go",
+        )
+        gcs.put_json(fin_manifest.gcs_bucket, f"{fin_manifest.gcs_prefix}/inputs/shards/shard-py-claude.json", py_shard.to_dict())
+        gcs.put_json(fin_manifest.gcs_bucket, f"{fin_manifest.gcs_prefix}/inputs/shards/shard-go-agy.json", go_shard.to_dict())
+        py_rec = _make_record(task="TASK-001", config_id="claude:opus-5.5-high", pass_at_1=True)
+        go_rec = _make_record(task="TASK-001", config_id="claude:opus-5.5-high", pass_at_1=False)
+        gcs.put_bytes(fin_manifest.gcs_bucket, f"{fin_manifest.gcs_prefix}/results/shard-py-claude.jsonl", (py_rec.to_json() + "\n").encode("utf-8"))
+        gcs.put_bytes(fin_manifest.gcs_bucket, f"{fin_manifest.gcs_prefix}/results/shard-go-agy.jsonl", (go_rec.to_json() + "\n").encode("utf-8"))
+
+        cb_client = MagicMock()
+        cb_client.get_build.return_value = {"status": "SUCCESS"}
+        gh_client = MagicMock()
+        rc = cloud_finalizer.run_finalizer(
+            bucket=fin_manifest.gcs_bucket,
+            prefix=fin_manifest.gcs_prefix,
+            sweep_id=fin_manifest.sweep_id,
+            gcs_client=gcs,
+            cloud_build_client=cb_client,
+            github_dispatch_client=gh_client,
+            env={"SWE_AI_BENCH_GH_DISPATCH_TOKEN": "ghp_tok"},
+        )
+        self.assertEqual(rc, 0)
+        snap = LeaderboardSnapshot.from_dict(
+            gcs.download_json(fin_manifest.gcs_bucket, f"leaderboard/snapshots/{fin_manifest.sweep_id}.json")
+        )
+        by_lang = {e.language: e for e in snap.entries}
+        self.assertEqual(set(by_lang.keys()), {"python", "go"})
+        self.assertEqual(by_lang["python"].tasks_passed, 1)
+        self.assertEqual(by_lang["go"].tasks_passed, 0)
+
     def test_finalizer_timeout_exits_1_and_never_leaks_token(self) -> None:
         from swe_ai_bench import cloud_finalizer
 
@@ -1051,6 +1136,7 @@ class TestCloudWorkerCliAndRealOrchestratorV18(unittest.TestCase):
         self.assertEqual(status_uploads[1]["state"], "RUNNING")
         self.assertEqual(status_uploads[1]["tasks_completed"], 1)
         self.assertEqual(status_uploads[1]["tasks_passed"], 1)
+        self.assertGreaterEqual(status_uploads[0]["tasks_completed"], 0)
         self.assertEqual(status_uploads[-1]["state"], "COMPLETE")
         self.assertTrue(any("/artifacts/shard-01-custom/" in o and o.endswith("/agent.patch") for o in uploaded_objs))
         gcs_jsonl = gcs.download_bytes(manifest.gcs_bucket, f"{manifest.gcs_prefix}/results/shard-01-custom.jsonl").decode("utf-8")
@@ -1060,6 +1146,53 @@ class TestCloudWorkerCliAndRealOrchestratorV18(unittest.TestCase):
         self.assertEqual(rec.meta.cloud_build_id, "cb-real-1")
         self.assertEqual(rec.meta.harness_version, "custom 1.0")
         self.assertTrue(rec.meta.isolate_global_config)
+
+        # Mid-shard failure preserves prior tasks_completed / tasks_passed in FAILED status upload
+        from swe_ai_bench.runner import BenchmarkOrchestrator
+
+        sub_mid = self.tmp_dir / "mid_fail"
+        sub_mid.mkdir()
+        mid_sha, mid_bundle = _create_repo_and_bundle(sub_mid)
+        gcs_mid = _FakeGcsClient()
+        manifest_mid = replace(
+            manifest,
+            shard_id="shard-02-midfail",
+            task_ids=["TASK-1"],
+            artifacts_mode="minimal",
+        )
+        gcs_mid.put_json(manifest_mid.gcs_bucket, f"{manifest_mid.gcs_prefix}/inputs/shards/{manifest_mid.shard_id}.json", manifest_mid.to_dict())
+        gcs_mid.put_bytes(manifest_mid.gcs_bucket, f"{manifest_mid.gcs_prefix}/inputs/repo.bundle", mid_bundle)
+        gcs_mid.put_bytes(manifest_mid.gcs_bucket, f"{manifest_mid.gcs_prefix}/inputs/tasks.tar.gz", _create_tasks_archive(sub_mid, "TASK-1", mid_sha))
+
+        def _fake_eval_and_boom(self_orch, *_args, **_kwargs):
+            return _make_record(pass_at_1=True)
+
+        def _fake_run_all_and_boom(self_orch):
+            self_orch.evaluate_single_run(self_orch.tasks[0], self_orch.matrix[0])
+            raise RuntimeError("disk full")
+
+        with (
+            patch.object(BenchmarkOrchestrator, "evaluate_single_run", _fake_eval_and_boom),
+            patch.object(BenchmarkOrchestrator, "run_all", _fake_run_all_and_boom),
+        ):
+            rc_mid = cloud_worker.run_worker(
+                bucket=manifest_mid.gcs_bucket,
+                prefix=manifest_mid.gcs_prefix,
+                sweep_id=manifest_mid.sweep_id,
+                shard_id=manifest_mid.shard_id,
+                gcs_client=gcs_mid,
+                orchestrator_cls=BenchmarkOrchestrator,
+                work_dir=sub_mid / "work",
+                env={"BUILD_ID": "cb-mid-fail"},
+                version_detector_fn=lambda _e, _m: "custom 1.0",
+            )
+        self.assertEqual(rc_mid, 1)
+        mid_status = ShardStatus.from_dict(
+            gcs_mid.download_json(manifest_mid.gcs_bucket, f"{manifest_mid.gcs_prefix}/status/{manifest_mid.shard_id}.json")
+        )
+        self.assertEqual(mid_status.state, "FAILED")
+        self.assertEqual(mid_status.tasks_completed, 1)
+        self.assertEqual(mid_status.tasks_passed, 1)
 
     def test_default_client_instantiation_uses_keyword_token_provider(self) -> None:
         from swe_ai_bench import cloud_finalizer, cloud_worker

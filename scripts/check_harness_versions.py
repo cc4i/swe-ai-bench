@@ -32,6 +32,8 @@ _ALLOWED_HTTP_HOSTS = frozenset({"registry.npmjs.org"}) | AGY_MANIFEST_HOSTS
 _SEMVER_RE = re.compile(r"\b(?:VERSION|AGY_VERSION)\s*=\s*['\"]?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?")
 _DOWNLOAD_BASE_URL_RE = re.compile(r"""\bDOWNLOAD_BASE_URL\s*=\s*['"](https://[^'"]+)['"]""")
 _FALLBACK_VER_RE = re.compile(r"\bv?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)\b")
+_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,64}$")
+_DIGEST_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 _IMAGE_URI_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
 _AR_HOST_RE = re.compile(r"^(?:[a-z0-9-]+-)?docker\.pkg\.dev$")
 
@@ -61,14 +63,18 @@ def _http_get(url: str) -> bytes:
         return bytes(resp.read())
 
 
+def _validate_cli_version(ver: str) -> str:
+    cleaned = ver.strip()
+    if not _VERSION_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid harness CLI version string: {ver!r}")
+    return cleaned
+
+
 def _parse_npm_version(raw: bytes) -> str:
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("version"), str):
         raise ValueError("Missing npm version field")
-    ver = payload["version"].strip()
-    if not ver or len(ver) > 64:
-        raise ValueError(f"Invalid npm version: {ver!r}")
-    return ver
+    return _validate_cli_version(payload["version"])
 
 
 def _parse_agy_version(raw: bytes, *, fetch: Callable[[str], bytes] | None = None) -> str:
@@ -76,12 +82,10 @@ def _parse_agy_version(raw: bytes, *, fetch: Callable[[str], bytes] | None = Non
     if text.startswith("{"):
         payload = json.loads(text)
         if isinstance(payload, dict) and isinstance(payload.get("version"), str):
-            ver = payload["version"].strip()
-            if ver and len(ver) <= 64:
-                return ver
+            return _validate_cli_version(payload["version"])
     match = _SEMVER_RE.search(text)
     if match:
-        return match.group(1)[:64]
+        return _validate_cli_version(match.group(1))
     base_match = _DOWNLOAD_BASE_URL_RE.search(text)
     if base_match and fetch is not None:
         base_url = _validate_agy_manifest_base_url(base_match.group(1))
@@ -89,12 +93,10 @@ def _parse_agy_version(raw: bytes, *, fetch: Callable[[str], bytes] | None = Non
         manifest_raw = fetch(manifest_url)
         manifest_payload = json.loads(manifest_raw.decode("utf-8", errors="replace"))
         if isinstance(manifest_payload, dict) and isinstance(manifest_payload.get("version"), str):
-            ver = manifest_payload["version"].strip()
-            if ver and len(ver) <= 64:
-                return ver
+            return _validate_cli_version(manifest_payload["version"])
     fallback = _FALLBACK_VER_RE.search(text)
     if fallback:
-        return fallback.group(1)[:64]
+        return _validate_cli_version(fallback.group(1))
     raise ValueError("Unable to extract agy version from installer payload")
 
 
@@ -132,8 +134,8 @@ def _parse_ar_image_uri(image_uri: str) -> tuple[str, str, str]:
     if not _IMAGE_URI_RE.match(cleaned) or ".." in cleaned or "/" not in cleaned:
         raise ValueError(f"Invalid Artifact Registry image URI: {image_uri!r}")
     host, rest = cleaned.split("/", 1)
-    if not _AR_HOST_RE.fullmatch(host) or not rest:
-        raise ValueError(f"Disallowed Artifact Registry host in URI: {image_uri!r}")
+    if not _AR_HOST_RE.fullmatch(host) or not rest or "/" not in rest:
+        raise ValueError(f"Invalid or disallowed Artifact Registry URI: {image_uri!r}")
     if "@" in rest:
         repo_path, ref = rest.split("@", 1)
     elif ":" in rest.rsplit("/", 1)[-1]:
@@ -161,6 +163,7 @@ def _fetch_ar_oci_config(
             capture_output=True,
             text=True,
             check=False,
+            timeout=HTTP_TIMEOUT_S,
         )
         if tok_res.returncode != 0 or not tok_res.stdout.strip():
             return None
@@ -180,7 +183,11 @@ def _fetch_ar_oci_config(
     )
     manifest = json.loads(manifest_raw.decode("utf-8"))
     if isinstance(manifest, dict) and isinstance(manifest.get("manifests"), list) and manifest["manifests"]:
-        entries = [m for m in manifest["manifests"] if isinstance(m, dict) and isinstance(m.get("digest"), str)]
+        entries = [
+            m
+            for m in manifest["manifests"]
+            if isinstance(m, dict) and isinstance(m.get("digest"), str) and _DIGEST_RE.fullmatch(m["digest"])
+        ]
         selected = next(
             (
                 m
@@ -193,8 +200,11 @@ def _fetch_ar_oci_config(
         )
         if selected is None:
             return None
+        sel_digest = selected["digest"]
+        if not _DIGEST_RE.fullmatch(sel_digest):
+            return None
         manifest_raw = get_fn(
-            f"https://{host}/v2/{repo_path}/manifests/{selected['digest']}",
+            f"https://{host}/v2/{repo_path}/manifests/{sel_digest}",
             {**auth_hdr, "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"},
         )
         manifest = json.loads(manifest_raw.decode("utf-8"))
@@ -203,7 +213,7 @@ def _fetch_ar_oci_config(
         return None
     cfg_obj = manifest.get("config")
     cfg_digest = cfg_obj.get("digest") if isinstance(cfg_obj, dict) else None
-    if not isinstance(cfg_digest, str) or not cfg_digest.startswith("sha256:"):
+    if not isinstance(cfg_digest, str) or not _DIGEST_RE.fullmatch(cfg_digest):
         return None
 
     blob_raw = get_fn(f"https://{host}/v2/{repo_path}/blobs/{cfg_digest}", auth_hdr)
@@ -231,6 +241,7 @@ def describe_ar_oci_version(image_uri: str) -> str | None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=HTTP_TIMEOUT_S,
     )
     if res.returncode != 0:
         return None
