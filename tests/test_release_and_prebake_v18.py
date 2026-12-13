@@ -297,7 +297,7 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir = Path(tmp)
             env = {
-                **os.environ,
+                **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                 "GIT_AUTHOR_NAME": "Test",
                 "GIT_AUTHOR_EMAIL": "test@example.com",
                 "GIT_COMMITTER_NAME": "Test",
