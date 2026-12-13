@@ -36,6 +36,11 @@ flowchart LR
 ### Installation
 
 ```bash
+# Download verified wheel / .zip release assets from GitHub Releases (v1.8.0+)
+gh release download v1.8.0 --repo cc4i/swe-ai-bench --pattern "swe-ai-bench-*.whl"
+uv pip install ./swe-ai-bench-1.8.0-py3-none-any.whl
+swe-ai-bench --version
+
 # Editable install via pip (or inside an active virtualenv)
 pip install -e .
 
@@ -285,6 +290,9 @@ Pass `--matrix <path>` to `swe-ai-bench run` using a JSON array of objects (see 
 | `env` | `object` (`string -> string`) | No | Extra environment variables merged into the agent subprocess environment (hashed in `content_hash`, never logged in plaintext) |
 | `timeout_seconds` | `int \| null` | No | Per-entry timeout override (`1..86400`), overriding `--timeout` |
 | `pricing` | `object \| null` | No | Per-entry USD/1M token rates: `{"input": float, "output": float, "cache_read"?: float, "cache_write"?: float, "cache_write_1h"?: float}` |
+| `image` | `string \| null` | No | Optional Artifact Registry image URI override (`1..256` chars); defaults to `<cloud-registry>/harness-<harness>:latest` (or `:<cloud-image-tag>`) resolved to immutable `@sha256:...` |
+| `machine_type` | `string \| null` | No | Optional Cloud Build machine class override (`E2_MEDIUM`, `E2_HIGHCPU_8`, `E2_HIGHCPU_32`, `N1_HIGHCPU_8`, `N1_HIGHCPU_32`) |
+| `cloud_secret` | `string \| null` | No | Optional Secret Manager secret name overriding `swe-ai-bench-auth-<harness>` |
 
 ### Built-in Adapters & Custom CLIs
 
@@ -308,15 +316,41 @@ Example `examples/matrix.example.json`:
 
 ---
 
+## Remote Execution on Google Cloud Build (`v1.8.0`)
+
+`swe-ai-bench run --backend cloud-build` fans out shards across uniform Cloud Build workers (`E2_HIGHCPU_8` default) using prebaked polyglot container images (`docker/Dockerfile.{base,claude,codex,agy}`), ephemeral truncated `git bundle` history (`base_commit` ancestry only), and Secret Manager `CredentialEnvelope` injection wiped from `/dev/shm` on `EXIT`.
+
+```bash
+# 1. Attach per-harness credentials into Secret Manager (zero secrets in repo/images/GCS)
+swe-ai-bench cloud auth set claude --mode litellm --from-env GEMINI_API_KEY --cloud-project "$GCP_PROJECT"
+swe-ai-bench cloud auth set agy --mode auth-bundle --from-home --cloud-project "$GCP_PROJECT"
+swe-ai-bench cloud auth check --harness all --cloud-project "$GCP_PROJECT"
+
+# 2. (Optional) Prebake base/harness images or a target-repo OS overlay across all harnesses
+swe-ai-bench cloud prebake --cloud-project "$GCP_PROJECT" --harness all
+swe-ai-bench cloud prebake --cloud-project "$GCP_PROJECT" --harness all \
+  --target-dockerfile ./bench.Dockerfile --image-tag java21
+
+# 3. Dispatch remote shards asynchronously (or with --cloud-hybrid-local antigravity) and merge
+swe-ai-bench run --backend cloud-build \
+  --cloud-project "$GCP_PROJECT" --cloud-bucket "$GCS_BUCKET" \
+  --repo /path/to/existing-repo --tasks-dir bench-tasks --matrix examples/matrix.example.json \
+  --cloud-wait --output-dir bench-results
+```
+
+---
+
 ## CLI Subcommands Reference
 
 | Subcommand | Key Flags & Defaults | Purpose |
 | :--- | :--- | :--- |
+| `--version` | Top-level flag | Print active `swe-ai-bench v<__version__>` and exit `0` |
 | `mine-tasks` | `--repo <DIR>` (req), `--output <DIR>`, `--max-tasks <N>` (`10`), `--max-commits <N>` (`500`), `--min-lines` (`5`), `--max-lines` (`250`), `--max-files` (`6`), `--max-hunks` (`24`), `--min-test-lines` (`1`), `--max-test-lines` (`1000`), `--difficulty-mix` (`30,50,20`), `--history-mode auto\|commits\|merges`, `--strategy balanced\|recent`, `--slice-on-shortfall`/`--no-slice` (`True`), `--slice-tool`/`--slice-model` (`antigravity`/`gemini-4-neon-high`), `--slice-command-template`, `--slice-timeout` (`180`), `--slice-max-attempts` (`2`), `--slice-max-parents` (`3`), `--prompt-hints dir\|none\|files`, `--include-path`/`--exclude-path`, `--lang`, `--auto-test-cmd`, `--verify`/`--verify-cmd`, `--require-ready`, `--dry-run`, `--overwrite` | Mine bounded, difficulty-balanced, deduplicated tasks (`base_commit.txt`, `prompt.md`, diffs, 20-key `meta.json` with difficulty/effort/timeout metadata, optional `test_cmd.txt`), enforcing `30,50,20` quotas when `--max-tasks > 3` and filling tier shortfalls via `history_mode="auto"` merge fallback and isolated LLM commit slicing unless `--no-slice` is set |
 | `slice-tasks` | `--repo <DIR>` (req), `--commit <SHA>` (req), `--output <DIR>` (`.evals/tasks`), `--target-difficulty auto\|Easy\|Medium` (`auto`), `--max-slices` (`3`), `--tool <TOOL>` (`antigravity`), `--model <MODEL>` (`gemini-4-neon-high`), `--command-template`, `--timeout` (`180`), `--max-attempts` (`2`), `--verify-cmd`, `--verify-timeout` (`120`), `--dry-run`, `--overwrite` | Decompose an oversized multi-hunk commit into 1–3 atomic `Easy`/`Medium` subtasks inside an isolated environment with `WorktreeSandbox` (`git add -N` + `git diff`) reconstruction, per-slice `SliceConfig` size/anti-leakage/multiset-subset validation, and hidden-test `FAIL_TO_PASS` oracle verification (`0` success, `1` slice/runtime error, `2` validation error) |
 | `refine-tasks` | `--tasks-dir <DIR>` (`.evals/tasks`), `--tool <TOOL>` (`antigravity`), `--model <MODEL>` (`gemini-4-neon-high`), `--command-template`/`--argv`, `--only-needs-review`, `--task-id <ID>` (rep), `--timeout <SEC>` (`180`), `--max-retries <N>` (`1`, `0..3`), `--dry-run`, `--fail-on-error` | Opt-in refinement of task prompts into 6-section GitHub-issue specs using existing CLI adapters inside an empty `TemporaryDirectory` with automated Anti-Leakage + Structure + Contract Coverage verification, `prompt.raw.md` preservation, `prompt.rejected.md` diagnostics, and deterministic exit codes (`0`/`1`/`2`) |
 | `init-task` | `--tasks-dir <DIR>`, `--id <TASK_ID>` (req), `--base-commit <SHA>` (`HEAD`) | Scaffold an empty 4-file task directory for manual authoring |
-| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--pricing <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC\|auto>` (`600`), `--repeats <K>` (`1`), `--concurrency <N>` (`1`), `--sandbox-isolation hooks\|full\|none` (`hooks`), `--isolate-global-config`, `--strict-tasks` | Validate inputs fail-fast (including `--timeout <SEC\|auto>` where `auto` enforces per-task `300s`/`600s`/`900s` budgets), execute `(Tool x Model x Task x Trial)` matrix in contamination-free `base_commit` sandboxes with repo hook isolation (restored before verify), optional global config isolation, PGID timeout cleanup, cached baselines, forensic artifacts (including `transcript.jsonl`), content-hashed resume, and fair Pareto reports |
+| `run` | `--repo <DIR>` (req), `--tasks-dir <DIR>`, `--output-dir <DIR>`, `--matrix <JSON>`, `--pricing <JSON>`, `--test-cmd <CMD>`, `--lint-cmd <CMD>`, `--timeout <SEC\|auto>` (`600`), `--repeats <K>` (`1`), `--concurrency <N>` (`1`), `--sandbox-isolation hooks\|full\|none` (`hooks`), `--isolate-global-config`, `--strict-tasks`, `--backend local\|cloud-build` (`local`), `--cloud-project`, `--cloud-bucket`, `--cloud-machine-type` (`E2_HIGHCPU_8`), `--cloud-max-parallel` (`10`), `--cloud-image-tag`, `--cloud-hybrid-local`, `--cloud-artifacts full\|minimal`, `--cloud-dry-run`, `--cloud-wait`/`--cloud-no-wait` | Validate inputs fail-fast, execute `(Tool x Model x Task x Trial)` matrix locally or remotely on Cloud Build (`cloud_worker` + `cloud_finalizer`) with truncated bundles, hook/global config isolation, PGID timeout cleanup, cached baselines, forensic artifacts, content-hashed resume, and fair Pareto reports |
+| `cloud` | `auth set\|check\|revoke`, `prebake [--target-dockerfile] [--image-tag]`, `status [--shard]`, `merge [--include-artifacts]`, `leaderboard-run` | Manage Secret Manager `CredentialEnvelope` secrets, build/smoke-verify Artifact Registry images, inspect live shards, merge remote/local results, and dispatch multi-suite leaderboard sweeps |
 | `report` | `--input <RESULTS.jsonl>` (req), `--output-dir <DIR>` (req), `--tasks-dir <DIR>` (opt), `--rescore`, `--pricing <JSON>`, `--estimate-unmeasured-cache-writes`, `--cache-write-ttl 5m\|1h` (`5m`) | Regenerate 4-Tier Progressive Disclosure `report.md` and self-contained offline `report.html` from `results.jsonl`, or non-destructively `--rescore` saved archive logs (`stdout.log`, `stderr.log`, `transcript.jsonl`) and re-price tokens (with optional `--pricing` or sensitivity `--estimate-unmeasured-cache-writes`) into a distinct `--output-dir` |
 | `monitor` | `--brain-dir <DIR>` (defaults to `$ANTIGRAVITY_BRAIN_DIR`, or auto-scans Antigravity CLI and IDE brain dirs), `--limit <N>` (`5`), `--follow` / `--no-follow`, `--full` | Inspect or live-stream active conversation transcripts (`BENCHMARK_FULL_TRANSCRIPT=1` for full steps) |
 
@@ -326,7 +360,8 @@ Example `examples/matrix.example.json`:
 
 | Path | Contents |
 | :--- | :--- |
-| `src/swe_ai_bench/` | Core package (`cli.py`, `runner.py`, `sandbox.py`, `adapters.py`, `miner.py`, `slicer.py`, `refiner.py`, `telemetry.py`, `report.py`, `models.py`) |
+| `src/swe_ai_bench/` | Core package (`cli.py`, `runner.py`, `sandbox.py`, `adapters.py`, `miner.py`, `slicer.py`, `refiner.py`, `telemetry.py`, `report.py`, `models.py`, `cloud.py`, `cloud_schemas.py`, `cloud_gcs.py`, `cloud_worker.py`, `cloud_finalizer.py`) |
+| `docker/` & `scripts/` | Polyglot harness containers (`Dockerfile.{base,claude,codex,agy}`, `entrypoint.sh`, `litellm-models.default.yaml`) and automation (`check_harness_versions.py`, `release_notes.py`) |
 | `tests/` | Unit and isolated-sandbox integration tests |
 | `examples/matrix.antigravity.example.json` | 3-entry `antigravity`-only (`agy`) comparison matrix (`opus-5.5-high`, `gemini-4-neon-high`, `gemini-4-neon-medium`) with `Tool & Turn Efficiency` `argv` rules |
 | `examples/matrix.example.json` | Sample 4-entry cross-tool and cross-model benchmark matrix (`agy`, `claude`, `codex`) |
@@ -338,3 +373,4 @@ Example `examples/matrix.example.json`:
 | `docs/specs/2026-12-11-prompt-quality-synthesis-and-readiness-design.md` | Hybrid 3-layer prompt quality synthesis & readiness specification |
 | `docs/specs/2026-12-12-telemetry-accounting-explicit-model-pricing-and-harness-fairness-design.md` | `v1.6.0` telemetry accounting, explicit 4-rate pricing, global isolation & `--rescore` specification |
 | `docs/specs/2026-12-12-fair-task-scoping-difficulty-quotas-and-commit-slicing-design.md` | `v1.7.0` fair task scoping bounds, `30/50/20` difficulty quotas, `--timeout auto`, & LLM commit slicing specification |
+| `docs/specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md` | `v1.8.0` Cloud Build remote runner, polyglot/LiteLLM prebaked harnesses, Secret Manager auth, & automated release pipeline specification |
