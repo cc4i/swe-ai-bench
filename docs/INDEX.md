@@ -32,8 +32,9 @@ No design spec (`parent: none`).
 | [2026-12-12-cloud-build-remote-runner-and-prebaked-harnesses-intent.md](intent/2026-12-12-cloud-build-remote-runner-and-prebaked-harnesses-intent.md) | intent | accepted | - |
 | [2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md](specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md) | spec | approved | - |
 | [2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md](plans/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md) | plan | shipped | a8aac81 |
-| [2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-plan.md](plans/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-plan.md) | plan | in-progress | - |
+| [2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-plan.md](plans/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-plan.md) | plan | shipped | 23e5407 |
 | [2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-review.md](reviews/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-review.md) | report | final | - |
+| [2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-review.md](reviews/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-2-review.md) | report | final | - |
 
 ## fair-task-scoping-difficulty-quotas-and-commit-slicing
 

@@ -1,7 +1,8 @@
 ---
 slug: cloud-build-remote-runner-and-prebaked-harnesses
 kind: plan
-status: in-progress
+status: shipped
+shipped: 23e5407
 parent: docs/specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md
 approved_by: "@cc4i"
 approved_on: "2026-12-13"
@@ -208,7 +209,7 @@ Verified directly across `src/swe_ai_bench/`, `.github/workflows/`, and `docker/
   - Apply LiteLLM/runtime optimizations 1–3: pass explicit `CLAUDE_CODE_EFFORT_LEVEL` (`medium`/`high`) in `benchmarks/leaderboard-matrix.json`, enable `disable_spend_logs: true` / `modify_params: true` / `set_verbose: false` in `benchmarks/litellm-models.yaml` and `docker/litellm-models.default.yaml`, prepend `<worktree>/src` and `<worktree>` in `WorktreeSandbox.agent_env()`, and launch loopback LiteLLM with `--num_workers 1`, `LITELLM_LOG=ERROR`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, and `DISABLE_AUTOUPDATER=1` in `src/swe_ai_bench/cloud_worker.py`.
 
 ### Execution Group 5: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
   - **Pre-Merge Release Unblock**: Before running `gh pr merge --merge`, verify whether annotated tag `v1.7.0` exists on `origin`; if absent, tag and push `v1.7.0` at `f30e1b1` (`git tag -a v1.7.0 f30e1b1 -m "v1.7.0 baseline (fair task scoping, difficulty quotas, commit slicing)" && git push origin v1.7.0`) *prior* to merging PR so the `push` on `main` trigger of `Release Pipeline` sees `v1.7.0` immediately with zero race and opens `chore(main): release 1.8.0` cleanly.
 
 ---
