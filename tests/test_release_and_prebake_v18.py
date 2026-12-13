@@ -125,14 +125,19 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
             "google-github-actions/auth@v2",
             "scripts/check_harness_versions.py",
             "gcloud builds submit",
-            "id -u",
-            "1000",
+            "id -u | grep -qx 1000",
+            "machineType: E2_HIGHCPU_8",
+            "logging: CLOUD_LOGGING_ONLY",
+            "prebake-staging",
+            "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON=",
             "claude_changed",
             "agy_changed",
             "release_promoted",
             ":latest",
         ):
             self.assertIn(required, text)
+        self.assertNotIn("$(id -u)", text)
+        self.assertNotIn("/usr/local/bin/entrypoint.sh env SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON=", text)
 
     def test_release_notes_gemini_fallback_and_scrubber(self) -> None:
         rn_path = SCRIPTS_DIR / "release_notes.py"
@@ -402,6 +407,62 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
         self.assertEqual(matrix["versions"], {"claude": "2.1.0", "codex": "0.9.0"})
         self.assertEqual(matrix["rebuild_harnesses"], ["claude"])
         self.assertEqual(matrix["check_errors"], {"agy": "check_failed"})
+
+    def test_describe_ar_oci_version_v2_manifest_and_sec11(self) -> None:
+        chv = _load_script_module("check_harness_versions_ar_v2_test", SCRIPTS_DIR / "check_harness_versions.py")
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_http_get(url: str, headers: dict[str, str]) -> bytes:
+            calls.append((url, headers.get("Authorization", "")))
+            if url.endswith("/manifests/latest"):
+                return json.dumps(
+                    {
+                        "schemaVersion": 2,
+                        "mediaType": "application/vnd.oci.image.index.v1+json",
+                        "manifests": [
+                            {
+                                "digest": "sha256:" + ("a" * 64),
+                                "platform": {"os": "linux", "architecture": "amd64"},
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+            if url.endswith("/manifests/" + "sha256:" + ("a" * 64)):
+                return json.dumps(
+                    {
+                        "schemaVersion": 2,
+                        "config": {"digest": "sha256:" + ("b" * 64)},
+                    }
+                ).encode("utf-8")
+            if url.endswith("/blobs/" + "sha256:" + ("b" * 64)):
+                return json.dumps(
+                    {
+                        "config": {
+                            "Labels": {
+                                "org.opencontainers.image.version": "2.1.346",
+                            }
+                        }
+                    }
+                ).encode("utf-8")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        cfg = chv._fetch_ar_oci_config(
+            "us-central1-docker.pkg.dev/demo-proj/swe-ai-bench/harness-claude:latest",
+            token="tok-123",
+            http_get=fake_http_get,
+        )
+        self.assertEqual(chv.extract_oci_version(cfg), "2.1.346")
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(auth == "Bearer tok-123" for _, auth in calls))
+
+        # Non-docker.pkg.dev hosts rejected fail-closed
+        with self.assertRaises(ValueError):
+            chv._fetch_ar_oci_config(
+                "evil.example.com/demo-proj/swe-ai-bench/harness-claude:latest",
+                token="tok-123",
+                http_get=fake_http_get,
+            )
 
     def test_check_harness_versions_agy_bootstrap_manifest_resolution(self) -> None:
         chv = _load_script_module("check_harness_versions_agy_test", SCRIPTS_DIR / "check_harness_versions.py")

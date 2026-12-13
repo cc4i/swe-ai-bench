@@ -32,7 +32,8 @@ _ALLOWED_HTTP_HOSTS = frozenset({"registry.npmjs.org"}) | AGY_MANIFEST_HOSTS
 _SEMVER_RE = re.compile(r"\b(?:VERSION|AGY_VERSION)\s*=\s*['\"]?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?")
 _DOWNLOAD_BASE_URL_RE = re.compile(r"""\bDOWNLOAD_BASE_URL\s*=\s*['"](https://[^'"]+)['"]""")
 _FALLBACK_VER_RE = re.compile(r"\bv?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)\b")
-_IMAGE_URI_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_IMAGE_URI_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+_AR_HOST_RE = re.compile(r"^(?:[a-z0-9-]+-)?docker\.pkg\.dev$")
 
 
 def validate_agy_version_url(url: str) -> str:
@@ -116,10 +117,115 @@ def extract_oci_version(payload: object) -> str | None:
     return None
 
 
+def _http_get_with_headers(url: str, headers: dict[str, str]) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "https" or not _AR_HOST_RE.fullmatch(host):
+        raise ValueError(f"Refusing non-Artifact-Registry URL: {url}")
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:  # noqa: S310 (allowlisted AR host)
+        return bytes(resp.read())
+
+
+def _parse_ar_image_uri(image_uri: str) -> tuple[str, str, str]:
+    cleaned = image_uri.strip()
+    if not _IMAGE_URI_RE.match(cleaned) or ".." in cleaned or "/" not in cleaned:
+        raise ValueError(f"Invalid Artifact Registry image URI: {image_uri!r}")
+    host, rest = cleaned.split("/", 1)
+    if not _AR_HOST_RE.fullmatch(host) or not rest:
+        raise ValueError(f"Disallowed Artifact Registry host in URI: {image_uri!r}")
+    if "@" in rest:
+        repo_path, ref = rest.split("@", 1)
+    elif ":" in rest.rsplit("/", 1)[-1]:
+        prefix, leaf = rest.rsplit("/", 1)
+        img_name, ref = leaf.split(":", 1)
+        repo_path = f"{prefix}/{img_name}"
+    else:
+        repo_path, ref = rest, "latest"
+    if not repo_path or not ref:
+        raise ValueError(f"Invalid Artifact Registry image URI: {image_uri!r}")
+    return host, repo_path, ref
+
+
+def _fetch_ar_oci_config(
+    image_uri: str,
+    *,
+    token: str | None = None,
+    http_get: Callable[[str, dict[str, str]], bytes] | None = None,
+) -> dict[str, Any] | None:
+    """Fetch OCI image config JSON via Artifact Registry HTTP v2 API."""
+    host, repo_path, ref = _parse_ar_image_uri(image_uri)
+    if token is None:
+        tok_res = subprocess.run(
+            ["gcloud", "auth", "print-access-token"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if tok_res.returncode != 0 or not tok_res.stdout.strip():
+            return None
+        token = tok_res.stdout.strip()
+
+    get_fn = http_get or _http_get_with_headers
+    auth_hdr = {"Authorization": f"Bearer {token}"}
+    accept_manifest = (
+        "application/vnd.oci.image.manifest.v1+json, "
+        "application/vnd.docker.distribution.manifest.v2+json, "
+        "application/vnd.oci.image.index.v1+json, "
+        "application/vnd.docker.distribution.manifest.list.v2+json"
+    )
+    manifest_raw = get_fn(
+        f"https://{host}/v2/{repo_path}/manifests/{ref}",
+        {**auth_hdr, "Accept": accept_manifest},
+    )
+    manifest = json.loads(manifest_raw.decode("utf-8"))
+    if isinstance(manifest, dict) and isinstance(manifest.get("manifests"), list) and manifest["manifests"]:
+        entries = [m for m in manifest["manifests"] if isinstance(m, dict) and isinstance(m.get("digest"), str)]
+        selected = next(
+            (
+                m
+                for m in entries
+                if isinstance(m.get("platform"), dict)
+                and m["platform"].get("os") == "linux"
+                and m["platform"].get("architecture") == "amd64"
+            ),
+            entries[0] if entries else None,
+        )
+        if selected is None:
+            return None
+        manifest_raw = get_fn(
+            f"https://{host}/v2/{repo_path}/manifests/{selected['digest']}",
+            {**auth_hdr, "Accept": "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"},
+        )
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+
+    if not isinstance(manifest, dict):
+        return None
+    cfg_obj = manifest.get("config")
+    cfg_digest = cfg_obj.get("digest") if isinstance(cfg_obj, dict) else None
+    if not isinstance(cfg_digest, str) or not cfg_digest.startswith("sha256:"):
+        return None
+
+    blob_raw = get_fn(f"https://{host}/v2/{repo_path}/blobs/{cfg_digest}", auth_hdr)
+    blob_payload = json.loads(blob_raw.decode("utf-8"))
+    return blob_payload if isinstance(blob_payload, dict) else None
+
+
 def describe_ar_oci_version(image_uri: str) -> str | None:
     """Query Artifact Registry for the current :latest OCI image version label."""
     if not _IMAGE_URI_RE.match(image_uri):
         raise ValueError(f"Invalid Artifact Registry image URI: {image_uri!r}")
+    try:
+        cfg_payload = _fetch_ar_oci_config(image_uri)
+        if cfg_payload is not None:
+            ver = extract_oci_version(cfg_payload)
+            if ver:
+                return ver
+    except ValueError:
+        raise
+    except Exception:
+        pass
+
     res = subprocess.run(
         ["gcloud", "artifacts", "docker", "images", "describe", image_uri, "--format=json"],
         capture_output=True,

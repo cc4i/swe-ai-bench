@@ -289,7 +289,7 @@ class CredentialFile:
                 f"CredentialFile.rel_path {rel_path!r} is not in the strict allowlist"
             )
         content_b64 = _require_str(
-            raw["content_b64"], "CredentialFile.content_b64", min_len=1, max_len=65536
+            raw["content_b64"], "CredentialFile.content_b64", min_len=0, max_len=65536
         )
         try:
             base64.b64decode(content_b64.encode("ascii"), validate=True)

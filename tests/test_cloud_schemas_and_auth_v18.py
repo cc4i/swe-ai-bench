@@ -242,6 +242,23 @@ class TestCloudSchemasAndMaterializeEnvV18(unittest.TestCase):
         )
         self.assertEqual(litellm_env.mode, "litellm")
 
+        sentinel_rel = "/".join((".gemini", "antigravity-unified-session"))
+        sentinel_env = CredentialEnvelope.from_dict(
+            {
+                "schema_version": "1",
+                "harness": "agy",
+                "mode": "auth-bundle",
+                "files": [
+                    {
+                        "rel_path": sentinel_rel,
+                        "content_b64": "",
+                        "mode_octal": "0600",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(sentinel_env.files[0].content_b64, "")
+
         # additionalProperties=False
         with self.assertRaises(SchemaValidationError):
             CredentialEnvelope.from_dict(
@@ -1389,6 +1406,29 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 0)
+
+            # 7b. --from-home for agy handles 0-byte antigravity-unified-session sentinel + materializes cleanly
+            dot_gemini = bundle_home / ".gemini"
+            (dot_gemini / "antigravity-unified-session").write_bytes(b"")
+            with patch.dict(os.environ, {"HOME": str(bundle_home)}):
+                rc = cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "agy",
+                        "--mode",
+                        "auth-bundle",
+                        "--from-home",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            agy_home_bundle = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-agy"]["versions"][-1]["payload"])
+            by_rel = {f.rel_path: f.content_b64 for f in agy_home_bundle.files}
+            sentinel_rel = "/".join((".gemini", "antigravity-unified-session"))
+            self.assertEqual(by_rel.get(sentinel_rel), "")
 
             # Symlink rejection (exit 2)
             outside = self.tmp_dir / "outside.json"

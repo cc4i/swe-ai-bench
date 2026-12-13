@@ -103,6 +103,7 @@ jobs:
         env:
           GCP_ARTIFACT_REGISTRY: ${{ secrets.GCP_ARTIFACT_REGISTRY }}
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_BUCKET: ${{ secrets.GCP_BUCKET }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           INPUT_HARNESSES: ${{ inputs.harnesses || 'all' }}
           CUSTOM_IMAGE_TAG: ${{ inputs.image_tag || '' }}
@@ -140,6 +141,10 @@ jobs:
           SHA7=$(git rev-parse --short=7 HEAD)
           BASE_TAG="${CUSTOM_IMAGE_TAG:-${PKG_TAG}-base-${SHA7}}"
           BASE_IMAGE="${GCP_ARTIFACT_REGISTRY}/base:${BASE_TAG}"
+          STAGING_FLAG=""
+          if [ -n "${GCP_BUCKET:-}" ]; then
+            STAGING_FLAG="--gcs-source-staging-dir=gs://${GCP_BUCKET#gs://}/prebake-staging"
+          fi
 
           # Build base image via Cloud Build
           CB_BASE=$(mktemp -t cb-base-XXXX.yaml)
@@ -148,8 +153,11 @@ jobs:
             - name: gcr.io/cloud-builders/docker
               args: ["build", "-f", "docker/Dockerfile.base", "-t", "${BASE_IMAGE}", "."]
           images: ["${BASE_IMAGE}"]
+          options:
+            machineType: E2_HIGHCPU_8
+            logging: CLOUD_LOGGING_ONLY
           EOF
-          gcloud builds submit --project "$GCP_PROJECT_ID" --config "$CB_BASE" .
+          gcloud builds submit --project "$GCP_PROJECT_ID" ${STAGING_FLAG:+"$STAGING_FLAG"} --config "$CB_BASE" .
           rm -f "$CB_BASE"
 
           CLAUDE_CHANGED="false"
@@ -197,14 +205,17 @@ jobs:
               args:
                 - -ec
                 - |
-                  test "\$(id -u)" -eq 1000
+                  id -u | grep -qx 1000
                   swe-ai-bench --version
                   rg --version >/dev/null && fd --version >/dev/null && jq --version >/dev/null && make --version >/dev/null && go version >/dev/null && uv --version >/dev/null && mise --version >/dev/null
                   ${HARNESS_SMOKE}
-                  /usr/local/bin/entrypoint.sh env SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON='{"schema_version":"1","harness":"codex","mode":"api-key","env_vars":{"OPENAI_API_KEY":"smoke-dummy"},"files":[{"rel_path":".codex/auth.json","content_b64":"e30=","mode_octal":"0600"}]}' bash -ec 'test -f "\$HOME/.codex/auth.json" && test -z "\${SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON:-}"'
+                  SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON='{"schema_version":"1","harness":"codex","mode":"api-key","env_vars":{"OPENAI_API_KEY":"smoke-dummy"},"files":[{"rel_path":".codex/auth.json","content_b64":"e30=","mode_octal":"0600"}]}' /usr/local/bin/entrypoint.sh python3 -c 'import os, pathlib; assert os.environ["HOME"] == "/dev/shm/swe-ai-bench-creds"; assert pathlib.Path(os.environ["HOME"], ".codex", "auth.json").is_file(); assert "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON" not in os.environ'
                   test ! -d /dev/shm/swe-ai-bench-creds
+          options:
+            machineType: E2_HIGHCPU_8
+            logging: CLOUD_LOGGING_ONLY
           EOF
-            gcloud builds submit --project "$GCP_PROJECT_ID" --config "$CB_HARNESS" .
+            gcloud builds submit --project "$GCP_PROJECT_ID" ${STAGING_FLAG:+"$STAGING_FLAG"} --config "$CB_HARNESS" .
             rm -f "$CB_HARNESS"
 
             # Promote :latest strictly after container smoke checks succeed
