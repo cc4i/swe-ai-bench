@@ -67,6 +67,13 @@ HARNESS_CONSTRAINTS_TEMPLATE = (
     "- Verify with targeted tests only: run the specific test files or test IDs that cover your change. "
     "Do not run the full test suite, repository-wide type checks, or repository-wide linters, "
     "even if repository documentation asks for them.\n"
+    "- Tool & turn efficiency: batch independent read-only shell/grep/file-read calls in parallel "
+    "(multiple tool calls per turn, never serializing single reads across turns); inspect generous file "
+    "slices (300-600 lines) rather than narrow chunks and never re-read line ranges already shown in context; "
+    "complete initial discovery in 2-4 turns before editing and skip peripheral packages unless a compile or test "
+    "failure points there.\n"
+    "- Do not create new test files, add new test functions, or edit existing test files unless the task prompt "
+    "explicitly requires test edits; hidden verification tests are applied after you exit.\n"
     "- Run every command in the foreground. Do not start background or long-running processes.\n"
     "- Stop as soon as the targeted tests pass."
 )

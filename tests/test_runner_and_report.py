@@ -808,6 +808,9 @@ class TestRunnerAndReport(unittest.TestCase):
         self.assertEqual(ns_def.max_test_lines, 1000)
         self.assertEqual(ns_def.difficulty_mix, "30,50,20")
         self.assertTrue(ns_def.slice_on_shortfall)
+        self.assertTrue(ns_def.refine_prompts)
+        self.assertEqual(ns_def.refine_timeout, 180)
+        self.assertEqual(ns_def.refine_max_retries, 1)
         self.assertEqual(ns_def.prompt_hints, "dir")
         self.assertEqual(ns_def.include_path, [])
         self.assertEqual(ns_def.exclude_path, [])
@@ -907,20 +910,140 @@ class TestRunnerAndReport(unittest.TestCase):
         self.assertIn("bugfix", dry_txt)
         self.assertIn("root_commit", dry_txt)
 
-        # Normal run exits 0, writes tasks, prints Mined summary table
+        # --no-refine normal run exits 0, writes tasks without invoking TaskPromptRefiner, prints Mined summary table
         real_out = self.tmp_dir / "cli_real_out"
         buf_real = io.StringIO()
-        with patch("sys.stdout", buf_real):
+        with patch("swe_ai_bench.refiner.TaskPromptRefiner.refine_tasks") as mock_no_ref, patch("sys.stdout", buf_real):
             rc_real = cli_main(
-                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(real_out), "--min-lines", "1"]
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(real_out), "--min-lines", "1", "--no-refine"]
             )
         self.assertEqual(rc_real, 0)
+        mock_no_ref.assert_not_called()
         self.assertTrue(real_out.is_dir())
         real_txt = buf_real.getvalue()
         self.assertIn("Mined 1 benchmark tasks", real_txt)
         self.assertIn("TASK-001-", real_txt)
 
-        # Fail-fast exit code 2 on invalid CLI arguments, quotes, refs, missing/non-Git repo
+        # Default --refine ON invokes TaskPromptRefiner for non-sliced tasks and fails closed (exit 1) on refine error
+        from swe_ai_bench.refiner import RefineSummary, TaskRefineResult
+
+        ref_ok_out = self.tmp_dir / "cli_refine_ok_out"
+        def _fake_refine_ok(tasks_dir, cfg):
+            tids = list(cfg.task_ids)
+            return RefineSummary(
+                tasks_dir=tasks_dir,
+                tool=cfg.tool,
+                model=cfg.model,
+                results=[
+                    TaskRefineResult(task_id=tid, status="refined", attempts=1, prompt_quality="ready")
+                    for tid in tids
+                ],
+            )
+        buf_ref_ok = io.StringIO()
+        with patch("swe_ai_bench.refiner.TaskPromptRefiner.refine_tasks", side_effect=_fake_refine_ok) as mock_ref_ok, patch(
+            "sys.stdout", buf_ref_ok
+        ):
+            rc_ref_ok = cli_main(
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(ref_ok_out), "--min-lines", "1"]
+            )
+        self.assertEqual(rc_ref_ok, 0)
+        mock_ref_ok.assert_called_once()
+        ref_cfg_passed = mock_ref_ok.call_args.args[1]
+        self.assertFalse(ref_cfg_passed.only_needs_review)
+        self.assertTrue(ref_cfg_passed.fail_on_error)
+        self.assertEqual(len(ref_cfg_passed.task_ids), 1)
+        self.assertIn("refined=1, skipped=0, failed=0", buf_ref_ok.getvalue())
+
+        # Fail-closed exit 1 when any task fails refinement
+        ref_fail_out = self.tmp_dir / "cli_refine_fail_out"
+        def _fake_refine_fail(tasks_dir, cfg):
+            return RefineSummary(
+                tasks_dir=tasks_dir,
+                tool=cfg.tool,
+                model=cfg.model,
+                results=[
+                    TaskRefineResult(
+                        task_id=cfg.task_ids[0],
+                        status="failed",
+                        attempts=1,
+                        prompt_quality="needs_review",
+                        error="synthesizer error",
+                    )
+                ],
+            )
+        buf_ref_fail = io.StringIO()
+        err_ref_fail = io.StringIO()
+        with patch("swe_ai_bench.refiner.TaskPromptRefiner.refine_tasks", side_effect=_fake_refine_fail), patch(
+            "sys.stdout", buf_ref_fail
+        ), patch("sys.stderr", err_ref_fail):
+            rc_ref_fail = cli_main(
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(ref_fail_out), "--min-lines", "1"]
+            )
+        self.assertEqual(rc_ref_fail, 1)
+        self.assertIn("Error:", err_ref_fail.getvalue())
+
+        # Exclude sliced_commit tasks from mandatory refine_tasks; skip refiner when all selected tasks are sliced
+        from swe_ai_bench.miner import MinedCandidateSummary, MiningSummary
+
+        mixed_summary = MiningSummary(
+            scanned_commits=2,
+            candidates_passed_static=2,
+            selected_tasks=[],
+            selected_summaries=[
+                MinedCandidateSummary(
+                    task_id="TASK-001-a",
+                    commit_sha="a" * 40,
+                    category="bugfix",
+                    difficulty="Easy",
+                    src_files_count=1,
+                    src_lines=10,
+                    test_added_lines=5,
+                    verified=True,
+                    warnings=(),
+                    meta={},
+                    task_origin="commit",
+                ),
+                MinedCandidateSummary(
+                    task_id="TASK-002-b-s1",
+                    commit_sha="b" * 40,
+                    category="bugfix",
+                    difficulty="Easy",
+                    src_files_count=1,
+                    src_lines=12,
+                    test_added_lines=4,
+                    verified=True,
+                    warnings=(),
+                    meta={},
+                    task_origin="sliced_commit",
+                ),
+            ],
+        )
+        slice_only_summary = MiningSummary(
+            scanned_commits=1,
+            candidates_passed_static=1,
+            selected_tasks=[],
+            selected_summaries=[mixed_summary.selected_summaries[1]],
+        )
+        with patch("swe_ai_bench.miner.GitTaskMiner.mine_tasks_with_summary", return_value=mixed_summary), patch(
+            "swe_ai_bench.refiner.TaskPromptRefiner.refine_tasks", side_effect=_fake_refine_ok
+        ) as mock_mixed_ref, patch("sys.stdout", io.StringIO()):
+            rc_mixed = cli_main(
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(self.tmp_dir / "mixed_out")]
+            )
+        self.assertEqual(rc_mixed, 0)
+        mock_mixed_ref.assert_called_once()
+        self.assertEqual(mock_mixed_ref.call_args.args[1].task_ids, ("TASK-001-a",))
+
+        with patch("swe_ai_bench.miner.GitTaskMiner.mine_tasks_with_summary", return_value=slice_only_summary), patch(
+            "swe_ai_bench.refiner.TaskPromptRefiner.refine_tasks"
+        ) as mock_slice_only_ref, patch("sys.stdout", io.StringIO()):
+            rc_slice_only = cli_main(
+                ["mine-tasks", "--repo", str(self.repo_dir), "--output", str(self.tmp_dir / "slice_only_out")]
+            )
+        self.assertEqual(rc_slice_only, 0)
+        mock_slice_only_ref.assert_not_called()
+
+        # Fail-fast exit code 2 on invalid CLI arguments, quotes, refs, missing/non-Git repo, or invalid --refine-*
         non_git = self.tmp_dir / "non_git_cli"
         non_git.mkdir()
         bad_invocations = [
@@ -934,6 +1057,10 @@ class TestRunnerAndReport(unittest.TestCase):
             ["mine-tasks", "--repo", str(self.repo_dir), "--rev-range", "nonexistent_ref_xyz"],
             ["mine-tasks", "--repo", str(self.tmp_dir / "does_not_exist")],
             ["mine-tasks", "--repo", str(non_git)],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--refine-timeout", "0"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--refine-max-retries", "9"],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--refine-command-template", ""],
+            ["mine-tasks", "--repo", str(self.repo_dir), "--refine-tool", "nonexistent_tool_xyz", "--dry-run"],
         ]
         for idx, argv in enumerate(bad_invocations):
             fail_out = self.tmp_dir / f"fail_out_{idx}"

@@ -296,13 +296,8 @@ class RefineSummary:
         return sum(1 for r in self.results if r.status in ("refined", "failed"))
 
 
-def validate_refine_config(config: RefineConfig, tasks_dir: Path) -> list[Path]:
-    """Validate RefineConfig bounds, adapter setup, and target task directories."""
-    if not tasks_dir.exists():
-        raise FileNotFoundError(f"Tasks directory not found: {tasks_dir}")
-    if not tasks_dir.is_dir():
-        raise ValueError(f"Tasks path is not a directory: {tasks_dir}")
-
+def validate_refine_options(config: RefineConfig) -> None:
+    """Validate RefineConfig scalar bounds, model rules, and adapter availability."""
     if isinstance(config.timeout_seconds, bool) or not isinstance(config.timeout_seconds, int):
         raise ValueError("--timeout must be an integer between 1 and 86400.")
     if config.timeout_seconds < 1 or config.timeout_seconds > 86400:
@@ -345,6 +340,16 @@ def validate_refine_config(config: RefineConfig, tasks_dir: Path) -> list[Path]:
             env=dict(config.env),
         )
     )
+
+
+def validate_refine_config(config: RefineConfig, tasks_dir: Path) -> list[Path]:
+    """Validate RefineConfig bounds, adapter setup, and target task directories."""
+    if not tasks_dir.exists():
+        raise FileNotFoundError(f"Tasks directory not found: {tasks_dir}")
+    if not tasks_dir.is_dir():
+        raise ValueError(f"Tasks path is not a directory: {tasks_dir}")
+
+    validate_refine_options(config)
 
     resolved_root = tasks_dir.resolve()
     if config.task_ids:

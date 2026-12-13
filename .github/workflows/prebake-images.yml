@@ -248,3 +248,15 @@ jobs:
           else
             echo "release_promoted=false" >> "$GITHUB_OUTPUT"
           fi
+
+  trigger-leaderboard:
+    name: Trigger Leaderboard Benchmark Sweep
+    needs: prebake
+    if: ${{ needs.prebake.outputs.claude_changed == 'true' || needs.prebake.outputs.agy_changed == 'true' || needs.prebake.outputs.release_promoted == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/leaderboard-bench.yml
+    with:
+      trigger_reason: ${{ needs.prebake.outputs.release_promoted == 'true' && 'release' || 'cli_upgrade' }}
+    secrets: inherit

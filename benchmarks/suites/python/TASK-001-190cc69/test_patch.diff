@@ -1,0 +1,76 @@
+diff --git a/tests/test_cloud_schemas_and_auth_v18.py b/tests/test_cloud_schemas_and_auth_v18.py
+index 2048e5d..bf5b01e 100644
+--- a/tests/test_cloud_schemas_and_auth_v18.py
++++ b/tests/test_cloud_schemas_and_auth_v18.py
+@@ -1407,10 +1407,15 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
+                 )
+             self.assertEqual(rc, 0)
+ 
+-            # 7b. --from-home for agy handles 0-byte antigravity-unified-session sentinel + materializes cleanly
++            # 7b. --from-home for agy handles 0-byte antigravity-unified-session sentinel + warns on darwin Keychain
+             dot_gemini = bundle_home / ".gemini"
+             (dot_gemini / "antigravity-unified-session").write_bytes(b"")
+-            with patch.dict(os.environ, {"HOME": str(bundle_home)}):
++            warn_err = io.StringIO()
++            with (
++                patch.dict(os.environ, {"HOME": str(bundle_home)}),
++                patch("swe_ai_bench.cloud.sys.platform", "darwin"),
++                patch("sys.stderr", warn_err),
++            ):
+                 rc = cli_main(
+                     [
+                         "cloud",
+@@ -1425,6 +1430,8 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
+                     ]
+                 )
+             self.assertEqual(rc, 0)
++            self.assertIn("Keychain", warn_err.getvalue())
++            self.assertIn("GEMINI_API_KEY", warn_err.getvalue())
+             agy_home_bundle = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-agy"]["versions"][-1]["payload"])
+             by_rel = {f.rel_path: f.content_b64 for f in agy_home_bundle.files}
+             sentinel_rel = "/".join((".gemini", "antigravity-unified-session"))
+@@ -2110,6 +2117,44 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
+             self.assertEqual(rc_term, 1)
+             self.assertIn(expected_shard_state, rec_out.getvalue())
+ 
++        # 2c. cloud status retries transient 404 from gcloud storage cat during GCS object overwrite
++        cat_attempts = {"n": 0}
++
++        def fake_transient_cat_gcloud(cmd: list[str], **kwargs):
++            if cmd[:3] == ["gcloud", "storage", "ls"]:
++                return subprocess.CompletedProcess(
++                    cmd,
++                    0,
++                    stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/status/claude:m1:s0.json\n",
++                    stderr="",
++                )
++            if cmd[:3] == ["gcloud", "storage", "cat"]:
++                cat_attempts["n"] += 1
++                if cat_attempts["n"] == 1:
++                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: (gcloud.storage.cat) not found: 404.")
++                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(status_payload), stderr="")
++            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++
++        retry_out = io.StringIO()
++        with (
++            patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_transient_cat_gcloud),
++            patch("swe_ai_bench.cloud.time.sleep", return_value=None),
++            patch("sys.stdout", retry_out),
++        ):
++            rc_retry = cli_main(
++                [
++                    "cloud",
++                    "status",
++                    "--sweep-id",
++                    "sweep_20261213_01",
++                    "--cloud-bucket",
++                    "demo-bkt-1",
++                ]
++            )
++        self.assertEqual(rc_retry, 0)
++        self.assertEqual(cat_attempts["n"], 2)
++        self.assertIn("COMPLETE", retry_out.getvalue())
++
+         # 3. cloud merge --include-artifacts path confinement & (task, config_id, trial_index) dedup
+         def _make_rec(task: str, cfg: str, tool: str, backend: str = "cloud-build") -> BenchmarkRunRecord:
+             return BenchmarkRunRecord(

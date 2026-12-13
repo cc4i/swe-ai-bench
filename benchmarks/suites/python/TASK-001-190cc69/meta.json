@@ -1,0 +1,24 @@
+{
+  "short_id": "TASK-001",
+  "title": "fix(cloud): retry transient GCS cat 404 during status polling and warn on macOS agy auth-bundle",
+  "difficulty": "Easy",
+  "effort_score": 15,
+  "effective_src_lines": 27,
+  "recommended_timeout_seconds": 300,
+  "summary": "fix(cloud): retry transient GCS cat 404 during status polling and warn on macOS agy auth-bundle",
+  "criteria": "Pass tests in tests/test_cloud_schemas_and_auth_v18.py (exit code 0, 0 regressions).",
+  "files": "src/swe_ai_bench/cloud.py",
+  "category": "bugfix",
+  "commit_sha": "190cc69d7a2682fd5cb722990df18690d54315a1",
+  "verified": true,
+  "warnings": [
+    "sparse_commit_message"
+  ],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "synthesized",
+  "prompt_synthesizer": "antigravity:gemini-4-neon-high",
+  "task_origin": "commit",
+  "parent_commit": null,
+  "slicer_model": null
+}

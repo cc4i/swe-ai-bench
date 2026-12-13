@@ -719,6 +719,161 @@ class TestTelemetryV16(unittest.TestCase):
             )
             self.assertEqual(tel_rescore["telemetry_source"], "estimated")
 
+    def test_story4_claude_split_tool_frames_turns_and_unreliable_non_anthropic_cost(self) -> None:
+        # Gemini via LiteLLM streams parallel tool_use calls across separate assistant frames sharing message.id,
+        # and Claude Code reports costBasis="unknown" priced at Opus $4/$20 rates instead of Gemini $3/$15/$0.15.
+        gemini_litellm_stream = "\n".join(
+            [
+                json.dumps({"type": "system", "session_id": "sess-gem-1"}),
+                # API Turn 1: 3 parallel calls split across 3 assistant frames sharing msg_g1
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_g1",
+                            "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "/wt/a.go"}}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_g1",
+                            "content": [{"type": "tool_use", "id": "call_2", "name": "Read", "input": {"file_path": "/wt/b.go"}}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_g1",
+                            "content": [{"type": "tool_use", "id": "call_3", "name": "Bash", "input": {"command": "go test ./..."}}],
+                        },
+                    }
+                ),
+                # API Turn 2: 2 parallel calls sharing msg_g2
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_g2",
+                            "content": [{"type": "tool_use", "id": "call_4", "name": "Edit", "input": {"file_path": "/wt/a.go"}}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_g2",
+                            "content": [{"type": "tool_use", "id": "call_5", "name": "Edit", "input": {"file_path": "/wt/b.go"}}],
+                        },
+                    }
+                ),
+                # API Turn 3: final summary text msg_g3
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_g3",
+                            "content": [{"type": "text", "text": "Done"}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "num_turns": 6,
+                        "total_cost_usd": 0.9012,
+                        "session_id": "sess-gem-1",
+                        "usage": {
+                            "input_tokens": 100000,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 400000,
+                            "output_tokens": 10000,
+                        },
+                        "modelUsage": {
+                            "gemini-4-neon-high": {
+                                "inputTokens": 100000,
+                                "outputTokens": 10000,
+                                "cacheReadInputTokens": 400000,
+                                "cacheCreationInputTokens": 0,
+                                "costUSD": 0.9012,
+                                "costBasis": "unknown",
+                            }
+                        },
+                    }
+                ),
+            ]
+        )
+        tel_gem = parse_agent_telemetry(
+            stdout=gemini_litellm_stream,
+            stderr="",
+            edited_files=["a.go", "b.go"],
+            relevant_files=["a.go", "b.go"],
+            model="gemini-4-neon-high",
+            worktree_path="/wt",
+            tool="claude-code",
+        )
+        # True deduplicated API turns = 3 (msg_g1, msg_g2, msg_g3), not 6 tool-call frames
+        self.assertEqual(tel_gem["total_turns"], 3)
+        self.assertEqual(tel_gem["tool_calls_read"], 2)
+        self.assertEqual(tel_gem["tool_calls_bash"], 1)
+        self.assertEqual(tel_gem["tool_calls_edit"], 2)
+        # Re-priced at Gemini 4 Neon ($3/1M in, $15/1M out, $0.15/1M cache read) instead of Opus-rate 0.9012
+        # 100k*3/1M ($0.30) + 400k*0.15/1M ($0.06) + 10k*15/1M ($0.15) = $0.51
+        self.assertEqual(tel_gem["cost_source"], "pricing_table")
+        self.assertAlmostEqual(tel_gem["estimated_cost_usd"], 0.51, places=6)
+
+        # Anthropic model with costBasis="list" continues to trust provider cost
+        opus_list_stream = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg_o1",
+                            "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "go test ./..."}}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "num_turns": 1,
+                        "total_cost_usd": 0.3433,
+                        "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 10000, "cache_read_input_tokens": 100000, "output_tokens": 500},
+                        "modelUsage": {
+                            "claude-opus-5-5-high": {
+                                "inputTokens": 1000,
+                                "outputTokens": 500,
+                                "cacheReadInputTokens": 100000,
+                                "cacheCreationInputTokens": 10000,
+                                "costUSD": 0.3433,
+                                "costBasis": "list",
+                            }
+                        },
+                    }
+                ),
+            ]
+        )
+        tel_opus = parse_agent_telemetry(
+            stdout=opus_list_stream,
+            stderr="",
+            edited_files=["a.go"],
+            relevant_files=["a.go"],
+            model="claude-opus-5-5-high",
+            worktree_path="/wt",
+            tool="claude-code",
+        )
+        self.assertEqual(tel_opus["cost_source"], "provider")
+        self.assertAlmostEqual(tel_opus["estimated_cost_usd"], 0.3433, places=6)
+        self.assertEqual(tel_opus["total_turns"], 1)
+
     def test_story5_codex_subset_cache_cumulative_guard_rollout_and_paths(self) -> None:
         # Scenario 5.1: Simultaneous subset cached_input_tokens + disjoint cache_write_input_tokens
         codex_51 = "\n".join(

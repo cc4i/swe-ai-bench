@@ -1,0 +1,111 @@
+diff --git a/tests/test_cloud_runner_worker_finalizer_v18.py b/tests/test_cloud_runner_worker_finalizer_v18.py
+index d939033..21c737f 100644
+--- a/tests/test_cloud_runner_worker_finalizer_v18.py
++++ b/tests/test_cloud_runner_worker_finalizer_v18.py
+@@ -1061,6 +1061,50 @@ class TestCloudWorkerCliAndRealOrchestratorV18(unittest.TestCase):
+         self.assertEqual(rec.meta.harness_version, "custom 1.0")
+         self.assertTrue(rec.meta.isolate_global_config)
+ 
++    def test_default_client_instantiation_uses_keyword_token_provider(self) -> None:
++        from swe_ai_bench import cloud_finalizer, cloud_worker
++        from swe_ai_bench.cloud_gcs import CloudApiError, CloudBuildClient, CloudGcsClient, GceMetadataTokenProvider
++
++        # Worker with gcs_client=None must construct CloudGcsClient(token_provider=...) without TypeError
++        with (
++            patch.object(GceMetadataTokenProvider, "get_token", return_value="tok-w"),
++            patch.object(
++                CloudGcsClient,
++                "download_json",
++                side_effect=CloudApiError("manifest missing", status_code=404),
++            ) as mock_dl,
++        ):
++            rc_w = cloud_worker.run_worker(
++                bucket="demo-bench-bucket",
++                prefix="sweeps/sweep-20261213-001",
++                sweep_id="sweep-20261213-001",
++                shard_id="shard-01-claude",
++                gcs_client=None,
++                work_dir=self.tmp_dir / "kw_worker",
++            )
++        self.assertEqual(rc_w, 1)
++        mock_dl.assert_called_once()
++
++        # Finalizer with gcs_client=None, cloud_build_client=None must instantiate both without TypeError
++        with (
++            patch.object(GceMetadataTokenProvider, "get_token", return_value="tok-f"),
++            patch.object(
++                CloudGcsClient,
++                "download_json",
++                side_effect=CloudApiError("finalizer manifest missing", status_code=404),
++            ) as mock_fin_dl,
++            patch.object(CloudBuildClient, "get_build", return_value={"status": "SUCCESS"}),
++        ):
++            rc_f = cloud_finalizer.run_finalizer(
++                bucket="demo-bench-bucket",
++                prefix="sweeps/sweep-20261213-001",
++                sweep_id="sweep-20261213-001",
++                gcs_client=None,
++                cloud_build_client=None,
++            )
++        self.assertEqual(rc_f, 1)
++        mock_fin_dl.assert_called_once()
++
+ 
+ class TestEntrypointRealCloudSchemasIntegrationV18(unittest.TestCase):
+     def test_live_entrypoint_with_real_cloud_schemas_materialize_env(self) -> None:
+diff --git a/tests/test_cloud_schemas_and_auth_v18.py b/tests/test_cloud_schemas_and_auth_v18.py
+index d8f76c6..2048e5d 100644
+--- a/tests/test_cloud_schemas_and_auth_v18.py
++++ b/tests/test_cloud_schemas_and_auth_v18.py
+@@ -2065,6 +2065,51 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
+         self.assertIn("COMPLETE", status_out.getvalue())
+         self.assertIn("build log line", status_out.getvalue())
+ 
++        # 2b. cloud status --follow reconciles QUEUED GCS status with failed/timed-out Cloud Build and exits 1 without hanging
++        for cb_term_status, expected_shard_state in (("FAILURE", "FAILED"), ("TIMEOUT", "TIMEOUT")):
++            queued_payload = {
++                **status_payload,
++                "state": "QUEUED",
++                "tasks_completed": 0,
++                "tasks_passed": 0,
++            }
++
++            def fake_reconcile_gcloud(cmd: list[str], *, _cb_st: str = cb_term_status, _qp: dict = queued_payload, **kwargs):
++                if cmd[:3] == ["gcloud", "storage", "ls"]:
++                    return subprocess.CompletedProcess(
++                        cmd,
++                        0,
++                        stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/status/claude:m1:s0.json\n",
++                        stderr="",
++                    )
++                if cmd[:3] == ["gcloud", "storage", "cat"]:
++                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_qp), stderr="")
++                if cmd[:3] == ["gcloud", "builds", "describe"]:
++                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": _cb_st}), stderr="")
++                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
++
++            rec_out = io.StringIO()
++            with (
++                patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_reconcile_gcloud),
++                patch("swe_ai_bench.cloud.time.sleep", side_effect=AssertionError("must not hang polling terminal build")),
++                patch("sys.stdout", rec_out),
++            ):
++                rc_term = cli_main(
++                    [
++                        "cloud",
++                        "status",
++                        "--sweep-id",
++                        "sweep_20261213_01",
++                        "--cloud-bucket",
++                        "demo-bkt-1",
++                        "--cloud-project",
++                        "demo-proj-1",
++                        "--follow",
++                    ]
++                )
++            self.assertEqual(rc_term, 1)
++            self.assertIn(expected_shard_state, rec_out.getvalue())
++
+         # 3. cloud merge --include-artifacts path confinement & (task, config_id, trial_index) dedup
+         def _make_rec(task: str, cfg: str, tool: str, backend: str = "cloud-build") -> BenchmarkRunRecord:
+             return BenchmarkRunRecord(

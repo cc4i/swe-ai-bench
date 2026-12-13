@@ -6,16 +6,10 @@
   "include-v-in-tag": true,
   "draft": true,
   "bump-minor-pre-major": true,
-  "extra-files": [
-    "src/swe_ai_bench/__init__.py"
-  ],
   "packages": {
     ".": {
       "package-name": "swe-ai-bench",
-      "changelog-path": "CHANGELOG.md",
-      "extra-files": [
-        "src/swe_ai_bench/__init__.py"
-      ]
+      "changelog-path": "CHANGELOG.md"
     }
   }
 }

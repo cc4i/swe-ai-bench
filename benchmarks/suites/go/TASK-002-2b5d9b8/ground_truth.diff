@@ -1,0 +1,129 @@
+diff --git a/internal/tui/canvas_model.go b/internal/tui/canvas_model.go
+index 44e077b..8d3512c 100644
+--- a/internal/tui/canvas_model.go
++++ b/internal/tui/canvas_model.go
+@@ -167,19 +167,19 @@ func (c *CanvasModel) isLiveDashView() bool {
+ 	return c.currentView.Cockpit != nil && isLiveDashCmd(c.originCmd)
+ }
+ 
+-var coreLiveResources = map[string]bool{
+-	"pods":                   true,
+-	"events":                 true,
+-	"deployments":            true,
+-	"statefulsets":           true,
+-	"daemonsets":             true,
+-	"replicasets":            true,
+-	"jobs":                   true,
+-	"cronjobs":               true,
+-	"nodes":                  true,
+-	"services":               true,
+-	"endpointslices":         true,
+-	"persistentvolumeclaims": true,
++func isLiveResourceGVR(gvr engine.GVR) bool {
++	if !gvr.Valid() {
++		return false
++	}
++	group := strings.ToLower(strings.TrimSpace(gvr.Group))
++	res := strings.ToLower(strings.TrimSpace(gvr.Resource))
++	if group == "" && res == "secrets" {
++		return false // v1/secrets stays excluded from informer RAM and background polling
++	}
++	if group == "metrics.k8s.io" || strings.Contains(res, "/") {
++		return false
++	}
++	return true
+ }
+ 
+ func (c *CanvasModel) isLiveCoreTableView() bool {
+@@ -208,7 +208,7 @@ func (c *CanvasModel) isLiveCoreTableView() bool {
+ 			return true
+ 		}
+ 		if c.currentView.TableMeta.GVR.Valid() {
+-			return coreLiveResources[strings.ToLower(strings.TrimSpace(c.currentView.TableMeta.GVR.Resource))]
++			return isLiveResourceGVR(c.currentView.TableMeta.GVR)
+ 		}
+ 	}
+ 	return isCoreLiveTableCmd(c.originCmd)
+@@ -229,9 +229,16 @@ func isCoreLiveTableCmd(cmd string) bool {
+ 		"job", "jobs",
+ 		"cj", "cronjob", "cronjobs",
+ 		"no", "node", "nodes",
++		"ns", "namespace", "namespaces",
+ 		"svc", "service", "services",
+ 		"eps", "endpointslices",
+ 		"pvc", "persistentvolumeclaims",
++		"pv", "persistentvolume", "persistentvolumes",
++		"ing", "ingress", "ingresses",
++		"cm", "configmap", "configmaps",
++		"hpa", "horizontalpodautoscaler", "horizontalpodautoscalers",
++		"pdb", "poddisruptionbudget", "poddisruptionbudgets",
++		"netpol", "networkpolicy", "networkpolicies",
+ 		"flows", "helm", "pf", "port-forward", "portforward",
+ 		"accel", "accelerators", "gpu", "gpus", "tpu", "tpus":
+ 		return true
+@@ -249,13 +256,17 @@ func (c *CanvasModel) watchTarget(defaultNS string) (engine.GVR, string, bool) {
+ 		return engine.GVRNodes, "", true
+ 	}
+ 	if c.currentView.TableMeta != nil && c.currentView.TableMeta.GVR.Valid() {
++		gvr := c.currentView.TableMeta.GVR
++		if !isLiveResourceGVR(gvr) {
++			return engine.GVR{}, "", false
++		}
+ 		ns := strings.TrimSpace(c.currentView.TableMeta.Namespace)
+-		if c.currentView.TableMeta.AllNS {
++		if c.currentView.TableMeta.AllNS || engine.IsClusterScopedGVR(gvr) {
+ 			ns = ""
+ 		} else if ns == "" {
+ 			ns = strings.TrimSpace(defaultNS)
+ 		}
+-		return c.currentView.TableMeta.GVR, ns, true
++		return gvr, ns, true
+ 	}
+ 	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(c.originCmd), ":"))
+ 	if len(fields) == 0 {
+@@ -280,13 +291,34 @@ func (c *CanvasModel) watchTarget(defaultNS string) (engine.GVR, string, bool) {
+ 	case "cj", "cronjob", "cronjobs":
+ 		gvr = engine.GVRCronJobs
+ 	case "no", "node", "nodes":
+-		gvr = engine.GVRNodes
++		return engine.GVRNodes, "", true
++	case "ns", "namespace", "namespaces":
++		if len(fields) == 1 {
++			return engine.GVRNamespaces, "", true
++		}
++		targetNS := strings.TrimSpace(fields[1])
++		if strings.EqualFold(targetNS, "all") || targetNS == "-A" || strings.EqualFold(targetNS, "--all-namespaces") {
++			targetNS = ""
++		}
++		return engine.GVRPods, targetNS, true
+ 	case "svc", "service", "services":
+ 		gvr = engine.GVRServices
+ 	case "eps", "endpointslices":
+ 		gvr = engine.GVREndpointSlices
+ 	case "pvc", "persistentvolumeclaims":
+ 		gvr = engine.GVRPersistentVolumeClaims
++	case "pv", "persistentvolume", "persistentvolumes":
++		return engine.GVRPersistentVolumes, "", true
++	case "ing", "ingress", "ingresses":
++		gvr = engine.GVRIngresses
++	case "cm", "configmap", "configmaps":
++		gvr = engine.GVRConfigMaps
++	case "hpa", "horizontalpodautoscaler", "horizontalpodautoscalers":
++		gvr = engine.GVRHorizontalPodAutoscalers
++	case "pdb", "poddisruptionbudget", "poddisruptionbudgets":
++		gvr = engine.GVRPodDisruptionBudgets
++	case "netpol", "networkpolicy", "networkpolicies":
++		gvr = engine.GVRNetworkPolicies
+ 	case "helm":
+ 		gvr = engine.GVRSecrets
+ 	case "accel", "accelerators", "gpu", "gpus", "tpu", "tpus":
+@@ -294,6 +326,9 @@ func (c *CanvasModel) watchTarget(defaultNS string) (engine.GVR, string, bool) {
+ 	default:
+ 		return engine.GVR{}, "", false
+ 	}
++	if engine.IsClusterScopedGVR(gvr) {
++		return gvr, "", true
++	}
+ 	return gvr, strings.TrimSpace(defaultNS), true
+ }
+ 

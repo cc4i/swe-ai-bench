@@ -1,0 +1,24 @@
+{
+  "short_id": "TASK-003",
+  "title": "fix(cloud): pass keyword token_provider in worker/finalizer and reconcile failed builds in status",
+  "difficulty": "Medium",
+  "effort_score": 56,
+  "effective_src_lines": 85,
+  "recommended_timeout_seconds": 600,
+  "summary": "fix(cloud): pass keyword token_provider in worker/finalizer and reconcile failed builds in status",
+  "criteria": "Pass tests in tests/test_cloud_runner_worker_finalizer_v18.py, tests/test_cloud_schemas_and_auth_v18.py (exit code 0, 0 regressions).",
+  "files": "src/swe_ai_bench/cloud.py, src/swe_ai_bench/cloud_finalizer.py, src/swe_ai_bench/cloud_worker.py",
+  "category": "bugfix",
+  "commit_sha": "d27c32aa6365697e588c7fadd1be1777e90039bc",
+  "verified": true,
+  "warnings": [
+    "sparse_commit_message"
+  ],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "synthesized",
+  "prompt_synthesizer": "antigravity:gemini-4-neon-high",
+  "task_origin": "commit",
+  "parent_commit": null,
+  "slicer_model": null
+}

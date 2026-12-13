@@ -1,0 +1,393 @@
+diff --git a/internal/tui/s3_tui_test.go b/internal/tui/s3_tui_test.go
+index 904e881..b6d327a 100644
+--- a/internal/tui/s3_tui_test.go
++++ b/internal/tui/s3_tui_test.go
+@@ -133,10 +133,16 @@ func (d *s3Dispatcher) PortForwardManager() engine.PortForwardManager {
+ 	return d.pfMgr
+ }
+ 
++type watchSubTarget struct {
++	gvr engine.GVR
++	ns  string
++}
++
+ type fakeWatchNotifier struct {
+ 	mu      sync.Mutex
+ 	subCnt  int
+ 	active  map[int]chan struct{}
++	subs    []watchSubTarget
+ 	nextID  int
+ 	version uint64
+ }
+@@ -151,13 +157,14 @@ func (w *fakeWatchNotifier) WatchVersion(_ engine.GVR, _ string) uint64 {
+ 	return w.version
+ }
+ 
+-func (w *fakeWatchNotifier) Subscribe(ctx context.Context, _ engine.GVR, _ string) <-chan struct{} {
++func (w *fakeWatchNotifier) Subscribe(ctx context.Context, gvr engine.GVR, ns string) <-chan struct{} {
+ 	ch := make(chan struct{}, 8)
+ 	w.mu.Lock()
+ 	id := w.nextID
+ 	w.nextID++
+ 	w.subCnt++
+ 	w.active[id] = ch
++	w.subs = append(w.subs, watchSubTarget{gvr: gvr, ns: ns})
+ 	w.mu.Unlock()
+ 	go func() {
+ 		<-ctx.Done()
+@@ -168,6 +175,16 @@ func (w *fakeWatchNotifier) Subscribe(ctx context.Context, _ engine.GVR, _ strin
+ 	return ch
+ }
+ 
++func (w *fakeWatchNotifier) LastTarget() (engine.GVR, string, bool) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if len(w.subs) == 0 {
++		return engine.GVR{}, "", false
++	}
++	last := w.subs[len(w.subs)-1]
++	return last.gvr, last.ns, true
++}
++
+ func (w *fakeWatchNotifier) Notify() {
+ 	w.mu.Lock()
+ 	defer w.mu.Unlock()
+@@ -1366,3 +1383,338 @@ func TestS3RemoteExecDebugGatingPortForwardAndMutationHotkeys(t *testing.T) {
+ 		t.Fatalf("T on CronJob dispatched %q, want ':trigger ...'", last)
+ 	}
+ }
++
++func drainCmdsCollectingWatch(t *testing.T, m *tui.Model, cmd tea.Cmd) []<-chan tea.Msg {
++	t.Helper()
++	var pending []<-chan tea.Msg
++	var step func(c tea.Cmd)
++	step = func(c tea.Cmd) {
++		if c == nil {
++			return
++		}
++		done := make(chan tea.Msg, 1)
++		go func() { done <- c() }()
++		select {
++		case msg := <-done:
++			if msg == nil {
++				return
++			}
++			if batch, ok := msg.(tea.BatchMsg); ok {
++				for _, sub := range batch {
++					step(sub)
++				}
++				return
++			}
++			tname := fmt.Sprintf("%T", msg)
++			if strings.Contains(tname, "watchNotifyMsg") || strings.Contains(tname, "liveTickMsg") {
++				return
++			}
++			_, nextCmd := m.Update(msg)
++			step(nextCmd)
++		case <-time.After(100 * time.Millisecond):
++			// Long-lived watch/tick wait cmd stays in-flight until Notify() or ctx cancel.
++			pending = append(pending, done)
++		}
++	}
++	step(cmd)
++	return pending
++}
++
++func waitWatchAndApplyRefresh(t *testing.T, m *tui.Model, wn *fakeWatchNotifier, pending []<-chan tea.Msg) {
++	t.Helper()
++	wn.Notify()
++	foundWatch := make(chan tea.Msg, len(pending)+1)
++	for _, ch := range pending {
++		go func(c <-chan tea.Msg) {
++			msg := <-c
++			if msg != nil && strings.Contains(fmt.Sprintf("%T", msg), "watchNotifyMsg") {
++				foundWatch <- msg
++			}
++		}(ch)
++	}
++	var watchMsg tea.Msg
++	select {
++	case watchMsg = <-foundWatch:
++	case <-time.After(2 * time.Second):
++		t.Fatal("timed out waiting for debounced watchNotifyMsg")
++	}
++	_, refreshBatch := m.Update(watchMsg)
++	if refreshBatch == nil {
++		t.Fatal("expected refresh cmd after watchNotifyMsg")
++	}
++	drainCmdsCollectingWatch(t, m, refreshBatch)
++}
++
++func TestS3NamespaceDeleteLiveWatchAndSecretsExcluded(t *testing.T) {
++	t.Parallel()
++
++	t.Run("namespaces table arms cluster-scoped watch and clears Terminating row on notify", func(t *testing.T) {
++		t.Parallel()
++
++		disp := newS3Dispatcher("staging-gke", "prod")
++		wn := newFakeWatchNotifier()
++		var nsPhase atomic.Int32
++		nsPhase.Store(1)
++
++		makeNSView := func() *engine.ViewSpec {
++			rows := []engine.TableRow{
++				{ID: "default", Cells: []string{"default", "Active", "10d"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "default"}},
++			}
++			if nsPhase.Load() == 1 {
++				rows = append(rows, engine.TableRow{
++					ID:    "demo",
++					Cells: []string{"demo", "Terminating", "5m"},
++					Ref:   &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "demo"},
++				})
++			}
++			return &engine.ViewSpec{
++				Kind:      engine.ViewDynamicTable,
++				SubMode:   engine.ViewSubModeResourceList,
++				Title:     "NS",
++				Tier:      engine.TierLocalFast,
++				Columns:   []engine.TableColumn{{Name: "NAME"}, {Name: "STATUS"}, {Name: "AGE"}},
++				Rows:      rows,
++				TableMeta: &engine.TableMetadata{GVR: engine.GVRNamespaces},
++			}
++		}
++		disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
++			return makeNSView(), nil
++		}
++
++		m := tui.NewModel(tui.Options{
++			Dispatcher:          disp,
++			InitialView:         ":ns",
++			AutoRefreshInterval: 5 * time.Second,
++			WatchNotifier:       wn,
++			WatchDebounce:       15 * time.Millisecond,
++		})
++		sendAndDrain(t, m, tea.WindowSizeMsg{Width: 132, Height: 30})
++		cmds := drainCmdsCollectingWatch(t, m, m.Init())
++
++		plain := tui.SanitizeMultiline(m.View().Content)
++		if !strings.Contains(plain, "● LIVE") || !strings.Contains(plain, "Terminating") {
++			t.Fatalf("expected ● LIVE and Terminating namespace row on :ns:\n%s", plain)
++		}
++		if wn.ActiveSubscribers() != 1 {
++			t.Fatalf("expected 1 active watch subscriber on :ns, got %d", wn.ActiveSubscribers())
++		}
++		gotGVR, gotNS, ok := wn.LastTarget()
++		if !ok || gotGVR != engine.GVRNamespaces || gotNS != "" {
++			t.Fatalf("expected cluster-scoped watch target (GVRNamespaces, \"\"), got (%+v, %q, ok=%v)", gotGVR, gotNS, ok)
++		}
++
++		nsPhase.Store(2)
++		waitWatchAndApplyRefresh(t, m, wn, cmds)
++
++		plainAfter := tui.SanitizeMultiline(m.View().Content)
++		if strings.Contains(plainAfter, "demo") || strings.Contains(plainAfter, "Terminating") {
++			t.Fatalf("expected deleted namespace 'demo' to disappear after watch notify:\n%s", plainAfter)
++		}
++		sendAndDrain(t, m, keyMsg("q"))
++	})
++
++	t.Run("delete confirmation return on :ns refreshes Terminating to gone on watch notify", func(t *testing.T) {
++		t.Parallel()
++
++		disp := newS3Dispatcher("staging-gke", "prod")
++		disp.ws.PolicyMode = engine.PolicyPropose
++		wn := newFakeWatchNotifier()
++		var nsState atomic.Int32 // 0=Active, 1=Terminating, 2=Deleted
++
++		makeNSView := func() *engine.ViewSpec {
++			rows := []engine.TableRow{
++				{ID: "default", Cells: []string{"default", "Active", "10d"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "default"}},
++			}
++			switch nsState.Load() {
++			case 0:
++				rows = append(rows, engine.TableRow{ID: "demo", Cells: []string{"demo", "Active", "5m"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "demo"}})
++			case 1:
++				rows = append(rows, engine.TableRow{ID: "demo", Cells: []string{"demo", "Terminating", "5m"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "demo"}})
++			}
++			return &engine.ViewSpec{
++				Kind:      engine.ViewDynamicTable,
++				SubMode:   engine.ViewSubModeResourceList,
++				Title:     "NS",
++				Tier:      engine.TierLocalFast,
++				Columns:   []engine.TableColumn{{Name: "NAME"}, {Name: "STATUS"}, {Name: "AGE"}},
++				Rows:      rows,
++				TableMeta: &engine.TableMetadata{GVR: engine.GVRNamespaces},
++			}
++		}
++
++		demoRef := engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "demo"}
++		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
++			switch {
++			case act.Kind == engine.ActionConfirm:
++				nsState.Store(1)
++				return &engine.ViewSpec{
++					Kind:           engine.ViewDiffConfirmation,
++					SubMode:        engine.ViewSubModeDiffConfirm,
++					Target:         &demoRef,
++					Title:          "Deleted: namespaces/demo",
++					Tier:           engine.TierLocalFast,
++					ConfirmOutcome: "applied",
++					AuditID:        "aud-del-ns",
++				}, nil
++			case strings.HasPrefix(strings.TrimSpace(act.Input), ":delete "):
++				return &engine.ViewSpec{
++					Kind:    engine.ViewDiffConfirmation,
++					SubMode: engine.ViewSubModeDiffConfirm,
++					Target:  &demoRef,
++					Title:   "Confirm Delete Namespace: demo",
++					Tier:    engine.TierLocalFast,
++					PendingConfirmation: &engine.PendingConfirmation{
++						ID:     "t0c-del-ns",
++						Target: demoRef,
++					},
++				}, nil
++			default:
++				return makeNSView(), nil
++			}
++		}
++
++		m := tui.NewModel(tui.Options{
++			Dispatcher:          disp,
++			InitialView:         ":ns",
++			AutoRefreshInterval: 5 * time.Second,
++			WatchNotifier:       wn,
++			WatchDebounce:       15 * time.Millisecond,
++		})
++		sendAndDrain(t, m, tea.WindowSizeMsg{Width: 132, Height: 30})
++		_ = drainCmdsCollectingWatch(t, m, m.Init())
++
++		// Move past synthetic "all" row (0) -> "default" (1) -> "demo" (2).
++		sendAndDrain(t, m, keyMsg("j"))
++		sendAndDrain(t, m, keyMsg("j"))
++		sendAndDrain(t, m, keyMsg("D"))
++		if m.ActiveView() == nil || m.ActiveView().PendingConfirmation == nil {
++			t.Fatalf("expected delete confirmation preview, got %+v", m.ActiveView())
++		}
++		sendAndDrain(t, m, keyMsg("a"))
++		if m.ActiveView() == nil || m.ActiveView().ConfirmOutcome != "applied" {
++			t.Fatalf("expected applied outcome, got %+v", m.ActiveView())
++		}
++
++		// Press Esc to return to :ns; initial refresh shows Terminating and arms live watch.
++		_, escCmd := m.Update(keyMsg("esc"))
++		postEscCmds := drainCmdsCollectingWatch(t, m, escCmd)
++		plainRet := tui.SanitizeMultiline(m.View().Content)
++		if !strings.Contains(plainRet, "● LIVE") || !strings.Contains(plainRet, "Terminating") {
++			t.Fatalf("expected ● LIVE and Terminating on return to :ns:\n%s", plainRet)
++		}
++		if gotGVR, gotNS, ok := wn.LastTarget(); !ok || gotGVR != engine.GVRNamespaces || gotNS != "" {
++			t.Fatalf("expected (GVRNamespaces, \"\") watch on return, got (%+v, %q, ok=%v)", gotGVR, gotNS, ok)
++		}
++
++		// Cluster emits DELETED -> live watch refreshes :ns so demo disappears.
++		nsState.Store(2)
++		waitWatchAndApplyRefresh(t, m, wn, postEscCmds)
++		plainAfter := tui.SanitizeMultiline(m.View().Content)
++		if strings.Contains(plainAfter, "demo") || strings.Contains(plainAfter, "Terminating") {
++			t.Fatalf("expected Terminating namespace 'demo' to disappear after watch event:\n%s", plainAfter)
++		}
++		sendAndDrain(t, m, keyMsg("q"))
++	})
++
++	t.Run("other watchable resource tables are live while v1/secrets stays excluded", func(t *testing.T) {
++		t.Parallel()
++
++		disp := newS3Dispatcher("staging-gke", "prod")
++		wn := newFakeWatchNotifier()
++		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
++			in := strings.ToLower(strings.TrimSpace(act.Input))
++			switch {
++			case strings.Contains(in, "sec"):
++				return &engine.ViewSpec{
++					Kind:      engine.ViewDynamicTable,
++					SubMode:   engine.ViewSubModeResourceList,
++					Title:     "Secrets (prod)",
++					Tier:      engine.TierLocalFast,
++					Columns:   []engine.TableColumn{{Name: "NAMESPACE"}, {Name: "NAME"}},
++					Rows:      []engine.TableRow{{ID: "prod/app-secret", Cells: []string{"prod", "app-secret"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "prod", Name: "app-secret"}}},
++					TableMeta: &engine.TableMetadata{GVR: engine.GVRSecrets, Namespace: "prod"},
++				}, nil
++			default:
++				return &engine.ViewSpec{
++					Kind:      engine.ViewDynamicTable,
++					SubMode:   engine.ViewSubModeResourceList,
++					Title:     "PV",
++					Tier:      engine.TierLocalFast,
++					Columns:   []engine.TableColumn{{Name: "NAME"}, {Name: "STATUS"}},
++					Rows:      []engine.TableRow{{ID: "pv-1", Cells: []string{"pv-1", "Bound"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "persistentvolumes", Name: "pv-1"}}},
++					TableMeta: &engine.TableMetadata{GVR: engine.GVRPersistentVolumes},
++				}, nil
++			}
++		}
++
++		m := tui.NewModel(tui.Options{
++			Dispatcher:          disp,
++			InitialView:         ":pv",
++			AutoRefreshInterval: 5 * time.Second,
++			WatchNotifier:       wn,
++			WatchDebounce:       15 * time.Millisecond,
++		})
++		sendAndDrain(t, m, tea.WindowSizeMsg{Width: 132, Height: 30})
++		_ = drainCmdsCollectingWatch(t, m, m.Init())
++
++		if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "● LIVE") {
++			t.Fatalf("expected ● LIVE on :pv:\n%s", tui.SanitizeMultiline(m.View().Content))
++		}
++		if gotGVR, gotNS, ok := wn.LastTarget(); !ok || gotGVR != engine.GVRPersistentVolumes || gotNS != "" {
++			t.Fatalf("expected (GVRPersistentVolumes, \"\"), got (%+v, %q, ok=%v)", gotGVR, gotNS, ok)
++		}
++
++		subsBeforeSec := wn.TotalSubscriptions()
++		typeCommand(t, m, "sec")
++		if strings.Contains(tui.SanitizeMultiline(m.View().Content), "● LIVE") {
++			t.Fatalf("v1/secrets must remain non-live:\n%s", tui.SanitizeMultiline(m.View().Content))
++		}
++		if wn.ActiveSubscribers() != 0 || wn.TotalSubscriptions() != subsBeforeSec {
++			t.Fatalf("v1/secrets must not subscribe to watches: active=%d totalBefore=%d totalAfter=%d", wn.ActiveSubscribers(), subsBeforeSec, wn.TotalSubscriptions())
++		}
++		sendAndDrain(t, m, keyMsg("q"))
++	})
++
++	t.Run("TableMeta nil fallback watchTarget handles :ns, :no, and :ns prod", func(t *testing.T) {
++		t.Parallel()
++
++		cases := []struct {
++			cmd     string
++			wantGVR engine.GVR
++			wantNS  string
++		}{
++			{cmd: ":ns", wantGVR: engine.GVRNamespaces, wantNS: ""},
++			{cmd: ":no", wantGVR: engine.GVRNodes, wantNS: ""},
++			{cmd: ":ns prod", wantGVR: engine.GVRPods, wantNS: "prod"},
++		}
++		for _, tc := range cases {
++			disp := newS3Dispatcher("staging-gke", "default")
++			wn := newFakeWatchNotifier()
++			disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
++				return &engine.ViewSpec{
++					Kind:    engine.ViewDynamicTable,
++					SubMode: engine.ViewSubModeResourceList,
++					Title:   "Fallback " + tc.cmd,
++					Tier:    engine.TierLocalFast,
++					Columns: []engine.TableColumn{{Name: "NAME"}},
++					Rows:    []engine.TableRow{{ID: "row-1", Cells: []string{"row-1"}}},
++				}, nil
++			}
++			m := tui.NewModel(tui.Options{
++				Dispatcher:          disp,
++				InitialView:         tc.cmd,
++				AutoRefreshInterval: 5 * time.Second,
++				WatchNotifier:       wn,
++				WatchDebounce:       15 * time.Millisecond,
++			})
++			sendAndDrain(t, m, tea.WindowSizeMsg{Width: 132, Height: 30})
++			_ = drainCmdsCollectingWatch(t, m, m.Init())
++
++			gotGVR, gotNS, ok := wn.LastTarget()
++			if !ok || gotGVR != tc.wantGVR || gotNS != tc.wantNS {
++				t.Fatalf("%s fallback watchTarget = (%+v, %q, ok=%v), want (%+v, %q, true)", tc.cmd, gotGVR, gotNS, ok, tc.wantGVR, tc.wantNS)
++			}
++			sendAndDrain(t, m, keyMsg("q"))
++		}
++	})
++}

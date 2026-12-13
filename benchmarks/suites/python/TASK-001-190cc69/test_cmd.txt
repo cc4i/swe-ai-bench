@@ -1,0 +1,1 @@
+python3 -m unittest -v tests/test_cloud_schemas_and_auth_v18.py

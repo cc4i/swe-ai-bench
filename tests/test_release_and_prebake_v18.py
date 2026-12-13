@@ -30,25 +30,47 @@ def _load_script_module(name: str, path: Path):
 
 class TestReleaseAndPrebakeV18(unittest.TestCase):
     def test_version_and_release_please_config_sync(self) -> None:
+        from swe_ai_bench import __version__
+
         pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = pyproject_data["project"]
-        self.assertEqual(project["version"], "1.7.0")
+        pkg_version = project["version"]
+        self.assertRegex(pkg_version, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(__version__, pkg_version)
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["requires-python"], ">=3.14")
 
-        init_text = (REPO_ROOT / "src" / "swe_ai_bench" / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn('__version__ = "1.7.0"  # x-release-please-version', init_text)
-
         manifest = json.loads((REPO_ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest, {".": "1.7.0"})
+        self.assertEqual(manifest, {".": pkg_version})
 
         rp_cfg = json.loads((REPO_ROOT / "release-please-config.json").read_text(encoding="utf-8"))
         self.assertEqual(rp_cfg["release-type"], "python")
         self.assertEqual(rp_cfg["package-name"], "swe-ai-bench")
         self.assertTrue(rp_cfg["include-v-in-tag"])
         self.assertTrue(rp_cfg["draft"])
-        extra_files = rp_cfg.get("extra-files") or rp_cfg.get("packages", {}).get(".", {}).get("extra-files", [])
-        self.assertIn("src/swe_ai_bench/__init__.py", extra_files)
+
+        root_extras = rp_cfg.get("extra-files", [])
+        pkg_extras = rp_cfg.get("packages", {}).get(".", {}).get("extra-files", [])
+        self.assertNotIn("src/swe_ai_bench/__init__.py", root_extras)
+        self.assertNotIn("src/swe_ai_bench/__init__.py", pkg_extras)
+
+    def test_version_resolves_from_importlib_metadata_without_pyproject(self) -> None:
+        from swe_ai_bench import _resolve_version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            site_init = Path(tmp) / "site-packages" / "swe_ai_bench" / "__init__.py"
+            site_init.parent.mkdir(parents=True)
+            site_init.write_text("", encoding="utf-8")
+
+            with patch("importlib.metadata.version", return_value="9.8.7") as mock_ver:
+                self.assertEqual(_resolve_version(module_file=site_init), "9.8.7")
+                mock_ver.assert_called_once_with("swe-ai-bench")
+
+            unrelated_pyproj = Path(tmp) / "pyproject.toml"
+            unrelated_pyproj.write_text('[project]\nname = "other-pkg"\nversion = "0.0.1"\n', encoding="utf-8")
+            with patch("importlib.metadata.version", return_value="9.8.7") as mock_ver:
+                self.assertEqual(_resolve_version(module_file=site_init), "9.8.7")
+                mock_ver.assert_called_once_with("swe-ai-bench")
 
     def test_release_workflow_contracts_zero_pypi_zero_homebrew(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
@@ -689,6 +711,10 @@ if "--materialize-env" in sys.argv:
         os.chmod(target, 0o600)
     for k, v in data.get("env_vars", {}).items():
         print(f"export {k}='{v}'")
+    if data.get("harness"):
+        print(f"export SWE_AI_BENCH_CREDENTIAL_HARNESS='{data['harness']}'")
+    if data.get("mode"):
+        print(f"export SWE_AI_BENCH_CREDENTIAL_MODE='{data['mode']}'")
     if data.get("harness") == "claude" and data.get("mode") == "oauth-token":
         print("unset ANTHROPIC_API_KEY")
 """,
@@ -710,6 +736,7 @@ if "--materialize-env" in sys.argv:
                 "SWE_AI_BENCH_CREDS_DIR": str(creds_dir),
                 "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON": json.dumps(envelope),
                 "ANTHROPIC_API_KEY": "stale-conflicting-key",
+                "CODEX_HOME": "/should/not/leak",
             }
             child_script = (
                 "import json, os, pathlib, sys; "
@@ -721,7 +748,7 @@ if "--materialize-env" in sys.argv:
                 "'anthropic': os.environ.get('ANTHROPIC_API_KEY'), "
                 "'oauth': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), "
                 "'file_exists': p.is_file(), "
-                "'file_mode': oct(p.stat().st_mode & 0o777)"
+                "'file_mode': oct(p.stat().st_mode & 0o777) if p.is_file() else None"
                 "})); "
                 "sys.exit(42)"
             )
@@ -735,13 +762,36 @@ if "--materialize-env" in sys.argv:
             self.assertEqual(res.returncode, 42, res.stderr)
             observed = json.loads(probe_out.read_text(encoding="utf-8"))
             self.assertEqual(observed["home"], str(creds_dir))
-            self.assertEqual(observed["codex_home"], str(creds_dir / ".codex"))
+            self.assertIsNone(observed["codex_home"])
             self.assertIsNone(observed["env_json"])
             self.assertIsNone(observed["anthropic"])
             self.assertEqual(observed["oauth"], "tok-123")
             self.assertTrue(observed["file_exists"])
             self.assertEqual(observed["file_mode"], "0o600")
             self.assertFalse(creds_dir.exists(), "EXIT trap must wipe creds dir")
+
+            for harness_name, expect_codex in (("agy", None), ("codex", str(creds_dir / ".codex"))):
+                probe_h = tmp_path / f"probe_{harness_name}.json"
+                h_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "PYTHONPATH": str(tmp_path / "stub_py"),
+                    "SWE_AI_BENCH_CREDS_DIR": str(creds_dir),
+                    "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON": json.dumps(
+                        {"schema_version": "1", "harness": harness_name, "mode": "api-key", "env_vars": {}, "files": []}
+                    ),
+                    "CODEX_HOME": "/should/not/leak",
+                }
+                res_h = subprocess.run(
+                    ["bash", str(ep_path), sys.executable, "-c", child_script, str(probe_h)],
+                    env=h_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_h.returncode, 42, res_h.stderr)
+                obs_h = json.loads(probe_h.read_text(encoding="utf-8"))
+                self.assertEqual(obs_h["codex_home"], expect_codex, f"harness={harness_name}")
+                self.assertFalse(creds_dir.exists())
 
     def test_no_legacy_tokens_or_forbidden_literals_in_owned_files(self) -> None:
         owned = [

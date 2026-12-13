@@ -432,12 +432,14 @@ class TestCloudWorkerV18(unittest.TestCase):
         )
 
         spawned_cmds: list[list[str]] = []
+        spawned_envs: list[dict[str, str]] = []
         fake_proc = MagicMock()
         fake_proc.poll.return_value = None
         health_calls: list[str] = []
 
         def _fake_popen(cmd, **kwargs):
             spawned_cmds.append(list(cmd))
+            spawned_envs.append(dict(kwargs.get("env") or {}))
             return fake_proc
 
         def _fake_health(url: str, timeout: float = 2.0) -> bool:
@@ -449,6 +451,12 @@ class TestCloudWorkerV18(unittest.TestCase):
         def _failing_orch(**kwargs):
             observed_env["ANTHROPIC_BASE_URL"] = os.environ.get("ANTHROPIC_BASE_URL")
             observed_env["ANTHROPIC_AUTH_TOKEN"] = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            observed_env["ANTHROPIC_API_KEY"] = os.environ.get("ANTHROPIC_API_KEY")
+            observed_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = os.environ.get(
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+            )
+            observed_env["DISABLE_TELEMETRY"] = os.environ.get("DISABLE_TELEMETRY")
+            observed_env["DISABLE_AUTOUPDATER"] = os.environ.get("DISABLE_AUTOUPDATER")
             orch = MagicMock()
             orch.run_all.side_effect = RuntimeError("orchestrator boom")
             return orch
@@ -456,12 +464,16 @@ class TestCloudWorkerV18(unittest.TestCase):
         work_env = {
             "SWE_AI_BENCH_CREDENTIAL_MODE": "litellm",
             "GEMINI_API_KEY": "test-gem-key",
+            "ANTHROPIC_API_KEY": "upstream-provider-secret",
             "BUILD_ID": "cb-lite-1",
         }
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ANTHROPIC_API_KEY", None)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "upstream-provider-secret"}, clear=False):
+            os.environ.pop("LITELLM_MASTER_KEY", None)
             os.environ.pop("ANTHROPIC_BASE_URL", None)
             os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+            os.environ.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+            os.environ.pop("DISABLE_TELEMETRY", None)
+            os.environ.pop("DISABLE_AUTOUPDATER", None)
             rc = cloud_worker.run_worker(
                 bucket=manifest.gcs_bucket,
                 prefix=manifest.gcs_prefix,
@@ -475,15 +487,34 @@ class TestCloudWorkerV18(unittest.TestCase):
                 health_check_fn=_fake_health,
                 sleep_fn=lambda _s: None,
             )
+            restored_api_key = os.environ.get("ANTHROPIC_API_KEY")
+            restored_traffic = os.environ.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+            restored_telemetry = os.environ.get("DISABLE_TELEMETRY")
+            restored_updater = os.environ.get("DISABLE_AUTOUPDATER")
 
         self.assertEqual(rc, 1)
         self.assertEqual(len(spawned_cmds), 1)
         self.assertEqual(spawned_cmds[0][:5], ["/opt/litellm-venv/bin/litellm", "--host", "127.0.0.1", "--port", "4000"])
         self.assertEqual(spawned_cmds[0][5], "--config")
+        self.assertIn("--num_workers", spawned_cmds[0])
+        nw_idx = spawned_cmds[0].index("--num_workers")
+        self.assertEqual(spawned_cmds[0][nw_idx + 1], "1")
         self.assertTrue(health_calls)
         self.assertEqual(health_calls[0], "http://127.0.0.1:4000/health/liveliness")
+        master_key = spawned_envs[0].get("LITELLM_MASTER_KEY", "")
+        self.assertTrue(master_key.startswith("sk-loopback-"), f"Expected sk-loopback-* master key, got {master_key!r}")
+        self.assertEqual(spawned_envs[0].get("ANTHROPIC_API_KEY"), "upstream-provider-secret")
+        self.assertEqual(spawned_envs[0].get("LITELLM_LOG"), "ERROR")
         self.assertEqual(observed_env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4000")
-        self.assertEqual(observed_env["ANTHROPIC_AUTH_TOKEN"], "litellm-loopback")
+        self.assertEqual(observed_env["ANTHROPIC_AUTH_TOKEN"], master_key)
+        self.assertIsNone(observed_env["ANTHROPIC_API_KEY"])
+        self.assertEqual(observed_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertEqual(observed_env["DISABLE_TELEMETRY"], "1")
+        self.assertEqual(observed_env["DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(restored_api_key, "upstream-provider-secret")
+        self.assertIsNone(restored_traffic)
+        self.assertIsNone(restored_telemetry)
+        self.assertIsNone(restored_updater)
         fake_proc.terminate.assert_called_once()
 
     def test_litellm_fallback_path_when_gcs_config_rel_absent(self) -> None:
@@ -530,7 +561,8 @@ class TestCloudWorkerV18(unittest.TestCase):
             self.assertIsNone(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
         self.assertEqual(rc, 0)
-        self.assertEqual(spawned_cmds[0][-1], str(fallback_cfg))
+        cfg_idx = spawned_cmds[0].index("--config")
+        self.assertEqual(spawned_cmds[0][cfg_idx + 1], str(fallback_cfg))
         fake_proc.terminate.assert_called_once()
 
     def test_enrichment_atomic_results_and_full_vs_minimal_artifacts_and_exit_0_on_task_fail(self) -> None:
@@ -1272,12 +1304,13 @@ class TestEntrypointRealCloudSchemasIntegrationV18(unittest.TestCase):
                 "PYTHONPATH": str(REPO_ROOT / "src"),
                 "SWE_AI_BENCH_CREDS_DIR": str(creds_dir),
                 "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON": json.dumps(envelope),
+                "CODEX_HOME": "/should/not/leak",
             }
             child_script = (
                 "import json, os, pathlib, sys; "
                 "home = pathlib.Path(os.environ['HOME']); "
                 "agy_p = home.joinpath('.gemini', 'antigravity-cli', 'settings.json'); "
-                "codex_p = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'; "
+                "codex_p = home / '.codex' / 'auth.json'; "
                 "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
                 "'home': os.environ.get('HOME'), "
                 "'codex_home': os.environ.get('CODEX_HOME'), "
@@ -1301,7 +1334,7 @@ class TestEntrypointRealCloudSchemasIntegrationV18(unittest.TestCase):
             self.assertEqual(res.returncode, 7, res.stderr)
             observed = json.loads(probe_out.read_text(encoding="utf-8"))
             self.assertEqual(observed["home"], str(creds_dir))
-            self.assertEqual(observed["codex_home"], str(creds_dir / ".codex"))
+            self.assertIsNone(observed["codex_home"])
             self.assertIsNone(observed["env_json"])
             self.assertEqual(observed["gem_key"], "gem-test-val-123")
             self.assertEqual(observed["mode"], "api-key")

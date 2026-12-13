@@ -1,0 +1,133 @@
+diff --git a/kaiscore/pkg/orchestrator/orchestrator_test.go b/kaiscore/pkg/orchestrator/orchestrator_test.go
+index c81c630..2671f0e 100644
+--- a/kaiscore/pkg/orchestrator/orchestrator_test.go
++++ b/kaiscore/pkg/orchestrator/orchestrator_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"sync"
+ 	"sync/atomic"
+ 	"testing"
++	"time"
+ 	"unicode/utf8"
+ 
+ 	"github.com/cc4i/kais/kaiscore/pkg/config"
+@@ -2813,3 +2814,120 @@ func TestOrchestratorDashNetDPv2SignalsHubbleProbeAndSystem2ToolNames(t *testing
+ 		t.Errorf("system2ToolNames missing DPv2 tools: %v", router.tools)
+ 	}
+ }
++
++func TestHubbleAliasRoutesToFlows(t *testing.T) {
++	t.Parallel()
++	ctx := context.Background()
++
++	now := time.Now().UTC()
++	base := newTestFixtureReader("prod")
++	reader := &flowsFakeReader{
++		orchFakeReader: base,
++		snap: &engine.FlowSnapshot{
++			Available: true,
++			Source:    "hubble-grpc",
++			Flows: []engine.NetworkFlow{{
++				Timestamp:   now,
++				Verdict:     "DROPPED",
++				Direction:   "EGRESS",
++				Source:      "prod/checkout-api-1",
++				Destination: "api.stripe.com",
++				Protocol:    "TCP",
++				Port:        443,
++				DropReason:  "POLICY_DENIED",
++			}},
++		},
++	}
++
++	orch := orchestrator.New(orchestrator.Dependencies{
++		Reader:         reader,
++		ClusterContext: "dpv2-gke",
++		Namespace:      "prod",
++	})
++
++	hv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":hubble"}, nil)
++	if err != nil {
++		t.Fatalf(":hubble dispatch failed: %v", err)
++	}
++	if hv.TableMeta == nil || hv.TableMeta.ViewKey != "flows" {
++		t.Fatalf(":hubble expected TableMeta.ViewKey=flows, got %+v", hv.TableMeta)
++	}
++	if len(hv.Rows) != 1 || hv.Rows[0].Cells[1] != "DROPPED" {
++		t.Fatalf(":hubble expected 1 flow row, got %+v", hv.Rows)
++	}
++
++	hvDrop, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":hubble --verdict DROPPED --limit 15"}, nil)
++	if err != nil {
++		t.Fatalf(":hubble --verdict DROPPED failed: %v", err)
++	}
++	if hvDrop.TableMeta == nil || hvDrop.TableMeta.ViewKey != "flows" {
++		t.Fatalf(":hubble --verdict DROPPED TableMeta = %+v", hvDrop.TableMeta)
++	}
++	q := reader.lastFlowQuery()
++	if q.Namespace != "prod" || q.Verdict != "DROPPED" || q.Limit != 15 {
++		t.Fatalf(":hubble FlowQuery = %+v, want ns=prod verdict=DROPPED limit=15", q)
++	}
++}
++
++func TestNSAllNamespacesSwitch(t *testing.T) {
++	t.Parallel()
++	ctx := context.Background()
++
++	r := newTestFixtureReader("prod")
++	r.docs[engine.GVRNamespaces] = []engine.ResourceDoc{
++		{APIVersion: "v1", Kind: "Namespace", Ref: engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "prod"}},
++		{APIVersion: "v1", Kind: "Namespace", Ref: engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "kube-system"}},
++	}
++	r.docs[engine.GVRPods] = []engine.ResourceDoc{
++		{APIVersion: "v1", Kind: "Pod", Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-a"}},
++		{APIVersion: "v1", Kind: "Pod", Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "coredns-1"}},
++	}
++
++	orch := orchestrator.New(orchestrator.Dependencies{
++		Reader:         r,
++		ClusterContext: "prod-gke",
++		Namespace:      "prod",
++	})
++
++	// Bare :ns still lists namespaces without changing active namespace.
++	nsList, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ns"}, nil)
++	if err != nil {
++		t.Fatalf(":ns failed: %v", err)
++	}
++	if nsList.TableMeta == nil || nsList.TableMeta.GVR != engine.GVRNamespaces || len(nsList.Rows) != 2 {
++		t.Fatalf("expected :ns to list 2 namespaces, got meta=%+v rows=%d", nsList.TableMeta, len(nsList.Rows))
++	}
++	if got := orch.Workspace().Namespace; got != "prod" {
++		t.Fatalf("bare :ns mutated Namespace to %q, want prod", got)
++	}
++
++	// :ns -A switches workspace namespace to all ("") and lists Pods across all namespaces.
++	allView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ns -A"}, nil)
++	if err != nil {
++		t.Fatalf(":ns -A failed: %v", err)
++	}
++	if got := orch.Workspace().Namespace; got != "" {
++		t.Errorf(":ns -A Namespace = %q, want empty (all namespaces)", got)
++	}
++	if allView.TableMeta == nil || allView.TableMeta.GVR != engine.GVRPods || len(allView.Rows) != 2 || !strings.Contains(allView.Title, "all namespaces") {
++		t.Fatalf(":ns -A view mismatch: title=%q meta=%+v rows=%d", allView.Title, allView.TableMeta, len(allView.Rows))
++	}
++
++	// :ns kube-system then :ns --all-namespaces resets back to all namespaces.
++	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ns kube-system"}, nil); err != nil {
++		t.Fatalf(":ns kube-system failed: %v", err)
++	}
++	if got := orch.Workspace().Namespace; got != "kube-system" {
++		t.Fatalf(":ns kube-system Namespace = %q, want kube-system", got)
++	}
++	allLong, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ns --all-namespaces"}, nil)
++	if err != nil {
++		t.Fatalf(":ns --all-namespaces failed: %v", err)
++	}
++	if got := orch.Workspace().Namespace; got != "" {
++		t.Errorf(":ns --all-namespaces Namespace = %q, want empty", got)
++	}
++	if allLong.TableMeta == nil || allLong.TableMeta.GVR != engine.GVRPods || len(allLong.Rows) != 2 {
++		t.Fatalf(":ns --all-namespaces view mismatch: meta=%+v rows=%d", allLong.TableMeta, len(allLong.Rows))
++	}
++}

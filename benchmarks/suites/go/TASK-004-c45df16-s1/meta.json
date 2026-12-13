@@ -1,0 +1,22 @@
+{
+  "short_id": "TASK-004",
+  "title": "Alias :hubble to flows and support :ns -A / --all-namespaces in orchestrator",
+  "difficulty": "Easy",
+  "effort_score": 13,
+  "effective_src_lines": 8,
+  "recommended_timeout_seconds": 300,
+  "summary": "Alias :hubble to flows and support :ns -A / --all-namespaces in orchestrator",
+  "criteria": "Pass tests in kaiscore/pkg/orchestrator/orchestrator_test.go (exit code 0, 0 regressions).",
+  "files": "kaiscore/pkg/orchestrator/orchestrator.go, kaiscore/pkg/orchestrator/tier0_verbs.go",
+  "category": "bugfix",
+  "commit_sha": "c45df1618cab52525aabd1290efd397f977d88e9",
+  "verified": true,
+  "warnings": [],
+  "prompt_quality": "ready",
+  "prompt_gaps": [],
+  "prompt_source": "sliced",
+  "prompt_synthesizer": "antigravity:gemini-4-neon-high",
+  "task_origin": "sliced_commit",
+  "parent_commit": "c45df1618cab52525aabd1290efd397f977d88e9",
+  "slicer_model": "antigravity:gemini-4-neon-high"
+}
