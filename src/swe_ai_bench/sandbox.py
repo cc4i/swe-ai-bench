@@ -62,6 +62,7 @@ _AGY_ALLOWLISTED_AUTH_FILES: tuple[str, ...] = (
     "/".join((".gemini", "installation_id")),
     "/".join((".gemini", "antigravity-cli", "installation_id")),
     "/".join((".gemini", "antigravity-cli", "jetski_state.pbtxt")),
+    "/".join((".gemini", "antigravity-cli", "settings.json")),
 )
 
 

@@ -10,6 +10,19 @@ from typing import Any
 
 _EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low", "-max", "-none")
 _CLAUDE_ALIAS_RE = re.compile(r"^(?:claude-)?(opus|sonnet|haiku)-(\d+)[.-](\d+)$")
+_HARNESS_ALIAS_MAP: dict[str, str] = {
+    "antigravity": "agy",
+    "agy": "agy",
+    "claude-code": "claude",
+    "claude": "claude",
+    "codex": "codex",
+    "codex-cli": "codex",
+}
+
+
+def normalize_canonical_harness(tool: str) -> str:
+    """Normalize tool names/aliases into canonical harness keys ('agy', 'claude', 'codex', or 'custom')."""
+    return _HARNESS_ALIAS_MAP.get(tool.strip().lower(), "custom")
 
 
 def normalize_canonical_model(model: str) -> str:
@@ -40,6 +53,9 @@ class MatrixEntry:
     argv: tuple[str, ...] | None = None
     timeout_seconds: int | None = None
     pricing: dict[str, float] | None = None
+    image: str | None = None
+    machine_type: str | None = None
+    cloud_secret: str | None = None
 
     @property
     def config_id(self) -> str:
@@ -96,6 +112,11 @@ class RunMeta:
     content_hash: str = ""
     artifact_dir: str = ""
     isolate_global_config: bool = False
+    execution_backend: str = "local"
+    cloud_build_id: str | None = None
+    cloud_machine_type: str | None = None
+    harness_image: str | None = None
+    harness_version: str | None = None
 
     def __post_init__(self) -> None:
         if not self.config_id:

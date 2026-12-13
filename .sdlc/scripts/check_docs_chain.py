@@ -63,6 +63,7 @@ BASE_CANDIDATES = ("origin/main", "main")
 DEFAULT_LEGACY_MAX_NUMBER = 12
 DEFAULT_REQUIRE_SPEC_MERMAID = True
 DEFAULT_SPEC_MERMAID_SINCE = "2026-12-02"
+MERMAID_SYNTAX_LINT_SINCE = "2026-12-13"
 DEFAULT_REQUIRE_SPEC_ALTERNATIVES = True
 DEFAULT_SPEC_ALTERNATIVES_SINCE = "2026-12-03"
 DEFAULT_CODE_PREFIXES: tuple[str, ...] = (
@@ -111,6 +112,10 @@ _ARCH_MERMAID = re.compile(
     re.MULTILINE,
 )
 _SEQ_MERMAID = re.compile(r"^\s*sequenceDiagram\b", re.MULTILINE)
+_RAW_TAG_PLACEHOLDER = re.compile(r"(?<!<)<([A-Za-z_][A-Za-z0-9_.:/-]*)>(?!>)")
+_SEQ_ARROW_TOKEN = re.compile(r"-->>|->>|-->|->")
+_SEQ_BLOCK_OPEN = re.compile(r"^(alt|opt|loop|par|critical|break|rect)(?:\s|$)")
+_SEQ_BLOCK_END = re.compile(r"^end(?:\s|$)")
 _SEQ_SECTION = re.compile(
     r"^#{2,4}\s+[^\n]*sequence\s+diagram[^\n]*(?:\n(.*?))?(?=^#{1,4}\s|\Z)",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
@@ -864,7 +869,63 @@ def check_spec_mermaid_diagrams(
                     f"{art.rel}: missing Mermaid `sequenceDiagram` for complex flows "
                     "(add a `sequenceDiagram` block or state `N/A` in the Sequence Diagram section)."
                 )
+        date_match = _DATED_PREFIX.match(art.name)
+        if date_match and date_match.group(1) >= MERMAID_SYNTAX_LINT_SINCE:
+            _check_strict_mermaid_blocks(art.rel, blocks, problems)
     return checked
+
+
+def _check_strict_mermaid_blocks(rel: str, blocks: list[str], problems: list[str]) -> None:
+    """Enforce strict Mermaid syntax rules on specs dated >= 2026-12-13."""
+    for idx, body in enumerate(blocks, start=1):
+        lines = body.splitlines()
+        is_seq = bool(_SEQ_MERMAID.search(body))
+        block_stack: list[str] = []
+        for line_no, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("%%"):
+                continue
+            tag_match = _RAW_TAG_PLACEHOLDER.search(raw_line)
+            if tag_match:
+                problems.append(
+                    f"{rel}: Mermaid block #{idx} line {line_no} contains raw `<{tag_match.group(1)}>` placeholder "
+                    "(use `{name}` or plain text instead)."
+                )
+            if not is_seq:
+                continue
+            if ";" in raw_line:
+                problems.append(
+                    f"{rel}: sequenceDiagram block #{idx} line {line_no} contains `;` "
+                    "(not permitted in sequenceDiagram)."
+                )
+            if '"' in raw_line:
+                problems.append(
+                    f"{rel}: sequenceDiagram block #{idx} line {line_no} contains double quote `\"` "
+                    "(not permitted in sequenceDiagram)."
+                )
+            if ":" in raw_line:
+                _, _, after_colon = raw_line.partition(":")
+                arrow_match = _SEQ_ARROW_TOKEN.search(after_colon)
+                if arrow_match:
+                    problems.append(
+                        f"{rel}: sequenceDiagram block #{idx} line {line_no} contains arrow token "
+                        f"`{arrow_match.group(0)}` after `:`."
+                    )
+            open_match = _SEQ_BLOCK_OPEN.match(stripped)
+            if open_match:
+                block_stack.append(open_match.group(1))
+            elif _SEQ_BLOCK_END.match(stripped):
+                if not block_stack:
+                    problems.append(
+                        f"{rel}: sequenceDiagram block #{idx} line {line_no} has unmatched `end`."
+                    )
+                else:
+                    block_stack.pop()
+        if is_seq and block_stack:
+            problems.append(
+                f"{rel}: sequenceDiagram block #{idx} has unclosed block(s) missing `end`: "
+                + ", ".join(block_stack)
+            )
 
 
 def check_spec_alternatives(
