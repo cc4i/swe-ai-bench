@@ -403,6 +403,74 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
         self.assertEqual(matrix["rebuild_harnesses"], ["claude"])
         self.assertEqual(matrix["check_errors"], {"agy": "check_failed"})
 
+    def test_check_harness_versions_agy_bootstrap_manifest_resolution(self) -> None:
+        chv = _load_script_module("check_harness_versions_agy_test", SCRIPTS_DIR / "check_harness_versions.py")
+
+        # 1. Live bootstrapper pattern: install.sh sets DOWNLOAD_BASE_URL without embedding VERSION=
+        calls: list[str] = []
+
+        def bootstrap_fetch(url: str) -> bytes:
+            calls.append(url)
+            if url == "https://antigravity.google/cli/install.sh":
+                return (
+                    '#!/bin/bash\nDOWNLOAD_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"\n'
+                    'MANIFEST_URL="$DOWNLOAD_BASE_URL/manifests/$platform.json"\n'
+                ).encode("utf-8")
+            if url == "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json":
+                return json.dumps({"version": "1.5.30", "url": "https://example.invalid/cli.tar.gz"}).encode("utf-8")
+            if "@anthropic-ai/claude-code" in url:
+                return json.dumps({"version": "2.1.0"}).encode("utf-8")
+            if "@openai/codex" in url:
+                return json.dumps({"version": "0.9.0"}).encode("utf-8")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        matrix = chv.check_versions(
+            fetch=bootstrap_fetch,
+            describe_oci_version=lambda _img: None,
+        )
+        self.assertEqual(matrix["check_errors"], {})
+        self.assertEqual(matrix["versions"]["agy"], "1.5.30")
+        self.assertIn(
+            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json",
+            calls,
+        )
+
+        # 2. SEC-11 rejects non-allowlisted DOWNLOAD_BASE_URL in bootstrapper script
+        def evil_bootstrap_fetch(url: str) -> bytes:
+            if url == "https://antigravity.google/cli/install.sh":
+                return b'#!/bin/bash\nDOWNLOAD_BASE_URL="https://evil.example.com"\n'
+            raise AssertionError(f"SEC-11 must block fetch to {url}")
+
+        with self.assertRaises(ValueError):
+            chv.resolve_upstream_version("agy", fetch=evil_bootstrap_fetch, agy_url="https://antigravity.google/cli/install.sh")
+        evil_matrix = chv.check_versions(harnesses=("agy",), fetch=evil_bootstrap_fetch)
+        self.assertEqual(evil_matrix["check_errors"], {"agy": "check_failed"})
+
+        # 3. Direct JSON and inline VERSION= payloads parse directly without a second fetch
+        direct_calls: list[str] = []
+
+        def json_fetch(url: str) -> bytes:
+            direct_calls.append(url)
+            return json.dumps({"version": "1.6.0"}).encode("utf-8")
+
+        self.assertEqual(
+            chv.resolve_upstream_version("agy", fetch=json_fetch, agy_url="https://antigravity.google/cli/install.sh"),
+            "1.6.0",
+        )
+        self.assertEqual(len(direct_calls), 1)
+
+        inline_calls: list[str] = []
+
+        def inline_fetch(url: str) -> bytes:
+            inline_calls.append(url)
+            return b'#!/bin/bash\nVERSION="1.6.1"\n'
+
+        self.assertEqual(
+            chv.resolve_upstream_version("agy", fetch=inline_fetch, agy_url="https://antigravity.google/cli/install.sh"),
+            "1.6.1",
+        )
+        self.assertEqual(len(inline_calls), 1)
+
     def test_dockerfiles_and_litellm_models_contract(self) -> None:
         base_df = (REPO_ROOT / "docker" / "Dockerfile.base").read_text(encoding="utf-8")
         self.assertIn("FROM python:3.14-slim-bookworm", base_df)
@@ -475,6 +543,8 @@ class TestReleaseAndPrebakeV18(unittest.TestCase):
 
         agy_df = (REPO_ROOT / "docker" / "Dockerfile.agy").read_text(encoding="utf-8")
         self.assertIn("/usr/local/bin/agy", agy_df)
+        self.assertIn("--dir /usr/local/bin", agy_df)
+        self.assertNotIn("AGY_INSTALL_DIR=", agy_df)
 
         litellm_yaml = (REPO_ROOT / "docker" / "litellm-models.default.yaml").read_text(encoding="utf-8")
         for model_alias in ("gemini-4-neon-medium", "gemini-4-neon-high", "opus-5.5-high"):

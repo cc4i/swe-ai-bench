@@ -21,8 +21,16 @@ NPM_ENDPOINTS = {
     "codex": "https://registry.npmjs.org/@openai/codex/latest",
 }
 DEFAULT_AGY_VERSION_URL = "https://antigravity.google/cli/install.sh"
+AGY_MANIFEST_HOSTS = frozenset(
+    {
+        "antigravity.google",
+        "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+    }
+)
+_ALLOWED_HTTP_HOSTS = frozenset({"registry.npmjs.org"}) | AGY_MANIFEST_HOSTS
 
 _SEMVER_RE = re.compile(r"\b(?:VERSION|AGY_VERSION)\s*=\s*['\"]?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?")
+_DOWNLOAD_BASE_URL_RE = re.compile(r"""\bDOWNLOAD_BASE_URL\s*=\s*['"](https://[^'"]+)['"]""")
 _FALLBACK_VER_RE = re.compile(r"\bv?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)\b")
 _IMAGE_URI_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
@@ -35,9 +43,17 @@ def validate_agy_version_url(url: str) -> str:
     return url.strip()
 
 
+def _validate_agy_manifest_base_url(url: str) -> str:
+    """Ensure resolved agy manifest DOWNLOAD_BASE_URL stays within allowlisted hosts."""
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme != "https" or parsed.hostname not in AGY_MANIFEST_HOSTS:
+        raise ValueError(f"Disallowed AGY DOWNLOAD_BASE_URL host: {url!r}")
+    return url.strip()
+
+
 def _http_get(url: str) -> bytes:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in {"registry.npmjs.org", "antigravity.google"}:
+    if parsed.scheme != "https" or parsed.hostname not in _ALLOWED_HTTP_HOSTS:
         raise ValueError(f"Refusing non-allowlisted upstream URL: {url}")
     req = urllib.request.Request(url, headers={"Accept": "application/json, text/plain, */*"}, method="GET")
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:  # noqa: S310 (allowlisted https endpoints)
@@ -54,7 +70,7 @@ def _parse_npm_version(raw: bytes) -> str:
     return ver
 
 
-def _parse_agy_version(raw: bytes) -> str:
+def _parse_agy_version(raw: bytes, *, fetch: Callable[[str], bytes] | None = None) -> str:
     text = raw.decode("utf-8", errors="replace").strip()
     if text.startswith("{"):
         payload = json.loads(text)
@@ -65,6 +81,16 @@ def _parse_agy_version(raw: bytes) -> str:
     match = _SEMVER_RE.search(text)
     if match:
         return match.group(1)[:64]
+    base_match = _DOWNLOAD_BASE_URL_RE.search(text)
+    if base_match and fetch is not None:
+        base_url = _validate_agy_manifest_base_url(base_match.group(1))
+        manifest_url = f"{base_url.rstrip('/')}/manifests/linux_amd64.json"
+        manifest_raw = fetch(manifest_url)
+        manifest_payload = json.loads(manifest_raw.decode("utf-8", errors="replace"))
+        if isinstance(manifest_payload, dict) and isinstance(manifest_payload.get("version"), str):
+            ver = manifest_payload["version"].strip()
+            if ver and len(ver) <= 64:
+                return ver
     fallback = _FALLBACK_VER_RE.search(text)
     if fallback:
         return fallback.group(1)[:64]
@@ -119,7 +145,7 @@ def resolve_upstream_version(
         return _parse_npm_version(fetch(NPM_ENDPOINTS[harness]))
     if harness == "agy":
         validated_url = validate_agy_version_url(agy_url)
-        return _parse_agy_version(fetch(validated_url))
+        return _parse_agy_version(fetch(validated_url), fetch=fetch)
     raise ValueError(f"Unsupported harness: {harness}")
 
 

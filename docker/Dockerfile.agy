@@ -7,11 +7,9 @@ ARG PACKAGE_VERSION=1.7.0
 USER root
 
 RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
-    && AGY_INSTALL_DIR=/usr/local/bin bash /tmp/agy-install.sh \
-    && rm -f /tmp/agy-install.sh \
-    && if [ ! -x /usr/local/bin/agy ] && command -v agy >/dev/null 2>&1; then \
-         ln -sf "$(command -v agy)" /usr/local/bin/agy; \
-       fi \
+    && bash /tmp/agy-install.sh --dir /usr/local/bin \
+    && rm -rf /tmp/agy-install.sh /root/.cache/antigravity \
+    && test -x /usr/local/bin/agy \
     && chmod 0755 /usr/local/bin/agy
 
 LABEL org.opencontainers.image.version="${HARNESS_VERSION}" \
