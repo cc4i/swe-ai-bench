@@ -951,5 +951,1231 @@ sequenceDiagram
         self.assertIn("rect", joined)
 
 
+def _git_run(repo: Path, *args: str) -> str:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+    res = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _create_sample_tasks_dir(root: Path, base_commit: str, task_ids: tuple[str, ...] = ("TASK-001",)) -> Path:
+    tasks_dir = root / "tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    for tid in task_ids:
+        tdir = tasks_dir / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "base_commit.txt").write_text(base_commit + "\n", encoding="utf-8")
+        (tdir / "prompt.md").write_text(f"Fix issue in {tid}.\n", encoding="utf-8")
+        (tdir / "test_patch.diff").write_text("", encoding="utf-8")
+        (tdir / "ground_truth.diff").write_text("", encoding="utf-8")
+    return tasks_dir
+
+
+class TestCloudControllerAndCliV18(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="swe_v18_cloud_ctrl_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_cli_version_and_expanded_matrix_validation(self) -> None:
+        from swe_ai_bench import __version__
+        from swe_ai_bench.cli import _load_matrix_file, main as cli_main
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "swe_ai_bench.cli", "--version"],
+            cwd=REPO_ROOT,
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout.strip(), f"swe-ai-bench v{__version__}")
+
+        matrix_path = self.tmp_dir / "matrix.json"
+        matrix_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "custom-1",
+                        "tool": "custom-runner",
+                        "model": "m1",
+                        "argv": ["my-runner", "{prompt}"],
+                        "image": "us-central1-docker.pkg.dev/demo-proj/swe-ai-bench/custom@sha256:" + ("a" * 64),
+                        "machine_type": "E2_HIGHCPU_32",
+                        "cloud_secret": "custom-secret-1",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        loaded = _load_matrix_file(matrix_path)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].machine_type, "E2_HIGHCPU_32")
+        self.assertEqual(loaded[0].cloud_secret, "custom-secret-1")
+        self.assertTrue(loaded[0].image and loaded[0].image.endswith("a" * 64))
+
+        for bad_entry in (
+            {"tool": "claude", "model": "m1", "machine_type": "GPU_H100"},
+            {"tool": "claude", "model": "m1", "cloud_secret": "bad/secret"},
+            {"tool": "claude", "model": "m1", "image": ""},
+        ):
+            bad_path = self.tmp_dir / "bad_matrix.json"
+            bad_path.write_text(json.dumps([bad_entry]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _load_matrix_file(bad_path)
+
+        # Local backend must make zero GCP / cloud controller calls
+        repo_dir = self.tmp_dir / "local_repo"
+        repo_dir.mkdir()
+        _git_run(repo_dir, "init")
+        _git_run(repo_dir, "config", "user.email", "bench@example.com")
+        _git_run(repo_dir, "config", "user.name", "Bench")
+        (repo_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git_run(repo_dir, "add", "app.py")
+        _git_run(repo_dir, "commit", "-m", "init")
+        sha = _git_run(repo_dir, "rev-parse", "HEAD")
+        tasks_dir = _create_sample_tasks_dir(self.tmp_dir, sha)
+        out_dir = self.tmp_dir / "local_out"
+
+        with (
+            patch("swe_ai_bench.cli.BenchmarkOrchestrator") as mock_orch,
+            patch("swe_ai_bench.cloud.subprocess.run", side_effect=AssertionError("no gcloud in local mode")),
+        ):
+            mock_orch.return_value.run_all.return_value = []
+            rc = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "local",
+                    "--repo",
+                    str(repo_dir),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--output-dir",
+                    str(out_dir),
+                    "--matrix",
+                    str(matrix_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            mock_orch.assert_called_once()
+
+    def test_cloud_auth_set_check_revoke_all_modes(self) -> None:
+        from swe_ai_bench.cli import main as cli_main
+        from swe_ai_bench.cloud_schemas import CredentialEnvelope
+
+        stored_secrets: dict[str, dict[str, object]] = {}
+        gcloud_calls: list[list[str]] = []
+
+        def fake_gcloud(cmd: list[str], *, input_text: str | None = None, **kwargs):
+            gcloud_calls.append(list(cmd))
+            if cmd[:3] == ["gcloud", "projects", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="1234567890\n", stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "describe"]:
+                sec = cmd[3]
+                if sec not in stored_secrets:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="NOT_FOUND")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"name": sec}), stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "create"]:
+                sec = cmd[3]
+                stored_secrets[sec] = {"versions": [], "iam": []}
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:4] == ["gcloud", "secrets", "versions", "add"]:
+                sec = cmd[4]
+                assert input_text is not None
+                stored_secrets[sec]["versions"].append({"name": "1", "state": "ENABLED", "payload": input_text})
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "add-iam-policy-binding"]:
+                sec = cmd[3]
+                member = next(a.split("=", 1)[1] for a in cmd if a.startswith("--member="))
+                role = next(a.split("=", 1)[1] for a in cmd if a.startswith("--role="))
+                stored_secrets[sec]["iam"].append({"role": role, "members": [member]})
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:4] == ["gcloud", "secrets", "versions", "list"]:
+                sec = cmd[4]
+                if "--format=value(name)" in cmd:
+                    vers = [v["name"] for v in stored_secrets.get(sec, {}).get("versions", []) if v["state"] != "DESTROYED"]
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(vers) + "\n", stderr="")
+                enabled = [v for v in stored_secrets.get(sec, {}).get("versions", []) if v["state"] == "ENABLED"]
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(enabled), stderr="")
+            if cmd[:4] == ["gcloud", "secrets", "versions", "access"]:
+                sec_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("--secret="))
+                vers = stored_secrets.get(sec_arg, {}).get("versions", [])
+                return subprocess.CompletedProcess(cmd, 0, stdout=vers[-1]["payload"], stderr="")
+            if cmd[:4] == ["gcloud", "secrets", "versions", "destroy"]:
+                ver = cmd[4]
+                sec_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("--secret="))
+                for v in stored_secrets.get(sec_arg, {}).get("versions", []):
+                    if v["name"] == ver:
+                        v["state"] = "DESTROYED"
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "get-iam-policy"]:
+                sec = cmd[3]
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"bindings": stored_secrets.get(sec, {}).get("iam", [])}),
+                    stderr="",
+                )
+            if cmd[:3] == ["gcloud", "projects", "get-iam-policy"]:
+                # Include aiplatform.user only when test env enables it
+                bindings = []
+                if os.environ.get("TEST_HAS_AIPLATFORM_ROLE", "1") == "1":
+                    bindings.append(
+                        {
+                            "role": "roles/aiplatform.user",
+                            "members": ["serviceAccount:1234567890@cloudbuild.gserviceaccount.com"],
+                        }
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"bindings": bindings}), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        settings_rel = "/".join((".gemini", "antigravity-cli", "settings.json"))
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud):
+            # 1. claude oauth-token from env -> CLAUDE_CODE_OAUTH_TOKEN (zero echo)
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {"MY_CLAUDE_TOK": "tok-secret-val-999"}),
+                patch("sys.stdout", stdout_buf),
+                patch("sys.stderr", stderr_buf),
+            ):
+                rc = cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "claude",
+                        "--mode",
+                        "oauth-token",
+                        "--from-env",
+                        "MY_CLAUDE_TOK",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                )
+            self.assertEqual(rc, 0, msg=stderr_buf.getvalue())
+            self.assertNotIn("tok-secret-val-999", stdout_buf.getvalue())
+            self.assertNotIn("tok-secret-val-999", stderr_buf.getvalue())
+            env_claude = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-claude"]["versions"][-1]["payload"])
+            self.assertEqual(env_claude.env_vars, {"CLAUDE_CODE_OAUTH_TOKEN": "tok-secret-val-999"})
+
+            # 2. agy api-key auto-adds antigravity-cli settings.json
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "gem-key-abc"}):
+                rc = cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "agy",
+                        "--mode",
+                        "api-key",
+                        "--from-env",
+                        "GEMINI_API_KEY",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            env_agy = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-agy"]["versions"][-1]["payload"])
+            self.assertEqual(env_agy.env_vars, {"GEMINI_API_KEY": "gem-key-abc"})
+            self.assertEqual(len(env_agy.files), 1)
+            self.assertEqual(env_agy.files[0].rel_path, settings_rel)
+            self.assertEqual(
+                json.loads(base64.b64decode(env_agy.files[0].content_b64).decode("utf-8")),
+                {"modelProvider": "gemini"},
+            )
+
+            # 3. codex api-key
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "oai-key-xyz"}):
+                rc = cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "codex",
+                        "--mode",
+                        "api-key",
+                        "--from-env",
+                        "OPENAI_API_KEY",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            env_codex = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-codex"]["versions"][-1]["payload"])
+            self.assertEqual(env_codex.env_vars, {"OPENAI_API_KEY": "oai-key-xyz"})
+
+            # 4. cloud auth check --harness all passes (0)
+            rc = cli_main(["cloud", "auth", "check", "--harness", "all", "--cloud-project", "demo-proj-1"])
+            self.assertEqual(rc, 0)
+
+            # 5. claude vertex-adc rejections + happy path + aiplatform.user check
+            self.assertEqual(
+                cli_main(["cloud", "auth", "set", "codex", "--mode", "vertex-adc", "--cloud-project", "demo-proj-1"]),
+                2,
+            )
+            self.assertEqual(
+                cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "claude",
+                        "--mode",
+                        "vertex-adc",
+                        "--from-env",
+                        "SOME_VAR",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                ),
+                2,
+            )
+            rc = cli_main(
+                [
+                    "cloud",
+                    "auth",
+                    "set",
+                    "claude",
+                    "--mode",
+                    "vertex-adc",
+                    "--vertex-region",
+                    "us-east5",
+                    "--cloud-project",
+                    "demo-proj-1",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            env_vtx = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-claude"]["versions"][-1]["payload"])
+            self.assertEqual(
+                env_vtx.env_vars,
+                {
+                    "CLAUDE_CODE_USE_VERTEX": "1",
+                    "ANTHROPIC_VERTEX_PROJECT_ID": "demo-proj-1",
+                    "CLOUD_ML_REGION": "us-east5",
+                },
+            )
+            with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "1"}):
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
+                    0,
+                )
+            with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "0"}):
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
+                    1,
+                )
+
+            # 6. litellm mode (claude only)
+            self.assertEqual(
+                cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "agy",
+                        "--mode",
+                        "litellm",
+                        "--from-env",
+                        "GEMINI_API_KEY",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                ),
+                2,
+            )
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "g-1", "ANTHROPIC_API_KEY": "a-1"}):
+                rc = cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "claude",
+                        "--mode",
+                        "litellm",
+                        "--from-env",
+                        "GEMINI_API_KEY",
+                        "--from-env",
+                        "ANTHROPIC_API_KEY",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            env_lt = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-claude"]["versions"][-1]["payload"])
+            self.assertEqual(env_lt.mode, "litellm")
+            self.assertEqual(env_lt.env_vars, {"GEMINI_API_KEY": "g-1", "ANTHROPIC_API_KEY": "a-1"})
+
+            # 7. auth-bundle: repeatable --from-file, --from-home, symlink rejection, claude rejection
+            self.assertEqual(
+                cli_main(["cloud", "auth", "set", "claude", "--mode", "auth-bundle", "--from-home", "--cloud-project", "demo-proj-1"]),
+                2,
+            )
+            bundle_home = self.tmp_dir / "bundle_home"
+            (bundle_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            f1 = bundle_home / ".gemini" / "google_accounts.json"
+            f2 = bundle_home / settings_rel
+            f1.write_text('{"active":"a@example.com"}', encoding="utf-8")
+            f2.write_text('{"modelProvider":"gemini"}', encoding="utf-8")
+            rc = cli_main(
+                [
+                    "cloud",
+                    "auth",
+                    "set",
+                    "agy",
+                    "--mode",
+                    "auth-bundle",
+                    "--from-file",
+                    str(f1),
+                    "--from-file",
+                    str(f2),
+                    "--cloud-project",
+                    "demo-proj-1",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            env_bundle = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-agy"]["versions"][-1]["payload"])
+            self.assertEqual({f.rel_path for f in env_bundle.files}, {"/".join((".gemini", "google_accounts.json")), settings_rel})
+
+            # --from-home for codex
+            (bundle_home / ".codex").mkdir(parents=True)
+            (bundle_home / ".codex" / "auth.json").write_text('{"token":"c-secret"}', encoding="utf-8")
+            with patch.dict(os.environ, {"HOME": str(bundle_home)}):
+                rc = cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "codex",
+                        "--mode",
+                        "auth-bundle",
+                        "--from-home",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+
+            # Symlink rejection (exit 2)
+            outside = self.tmp_dir / "outside.json"
+            outside.write_text("{}", encoding="utf-8")
+            sym_path = self.tmp_dir / "google_accounts.json"
+            os.symlink(outside, sym_path)
+            self.assertEqual(
+                cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "agy",
+                        "--mode",
+                        "auth-bundle",
+                        "--from-file",
+                        str(sym_path),
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                ),
+                2,
+            )
+
+            # Non-TTY missing source exits 2
+            fake_stdin = io.StringIO("")
+            with patch("sys.stdin", fake_stdin):
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "set", "claude", "--mode", "api-key", "--cloud-project", "demo-proj-1"]),
+                    2,
+                )
+
+            # 8. cloud auth revoke destroys versions, subsequent check exits 1
+            self.assertEqual(cli_main(["cloud", "auth", "revoke", "codex", "--cloud-project", "demo-proj-1"]), 0)
+            self.assertEqual(cli_main(["cloud", "auth", "check", "--harness", "codex", "--cloud-project", "demo-proj-1"]), 1)
+
+    def test_least_privilege_cloudbuild_payload_isolation(self) -> None:
+        from swe_ai_bench.cloud import (
+            build_finalizer_cloudbuild_config,
+            build_worker_cloudbuild_config,
+            render_cloudbuild_yaml,
+        )
+
+        worker_cfg = build_worker_cloudbuild_config(
+            cloud_project="demo-proj-1",
+            gcs_bucket="demo-bench-bucket",
+            gcs_prefix="sweeps/sweep_20261213_01",
+            sweep_id="sweep_20261213_01",
+            shard_id="claude:opus-5.5:s0",
+            harness="claude",
+            harness_image="us-central1-docker.pkg.dev/demo-proj-1/swe-ai-bench/harness-claude@sha256:" + ("a" * 64),
+            machine_type="E2_HIGHCPU_8",
+            secret_name="swe-ai-bench-auth-claude",
+            test_cmd=["pytest", "-q"],
+            lint_cmd=["ruff", "check", "."],
+            sandbox_isolation="hooks",
+            isolate_global_config=True,
+        )
+        worker_secrets = worker_cfg["availableSecrets"]["secretManager"]
+        self.assertEqual(len(worker_secrets), 1)
+        self.assertEqual(worker_secrets[0]["env"], "SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON")
+        self.assertEqual(
+            worker_secrets[0]["versionName"],
+            "projects/demo-proj-1/secrets/swe-ai-bench-auth-claude/versions/latest",
+        )
+        worker_yaml = render_cloudbuild_yaml(worker_cfg)
+        self.assertNotIn("swe-ai-bench-auth-codex", worker_yaml)
+        self.assertNotIn("swe-ai-bench-auth-agy", worker_yaml)
+        self.assertNotIn("swe-ai-bench-gh-dispatch", worker_yaml)
+        step0 = worker_cfg["steps"][0]
+        self.assertNotIn("entrypoint", step0)  # must preserve Dockerfile entrypoint.sh
+        self.assertEqual(step0["args"][:3], ["python3", "-m", "swe_ai_bench.cloud_worker"])
+        self.assertIn("--shard-id", step0["args"])
+        self.assertIn("--isolate-global-config", step0["args"])
+
+        # Custom harness without cloud_secret omits availableSecrets
+        custom_cfg = build_worker_cloudbuild_config(
+            cloud_project="demo-proj-1",
+            gcs_bucket="demo-bench-bucket",
+            gcs_prefix="sweeps/sweep_20261213_01",
+            sweep_id="sweep_20261213_01",
+            shard_id="custom:m1:s0",
+            harness="custom",
+            harness_image="us-central1-docker.pkg.dev/demo-proj-1/swe-ai-bench/custom@sha256:" + ("b" * 64),
+            machine_type="E2_HIGHCPU_8",
+            secret_name=None,
+        )
+        self.assertNotIn("availableSecrets", custom_cfg)
+        self.assertNotIn("secretEnv", custom_cfg["steps"][0])
+
+        # Finalizer binds ONLY swe-ai-bench-gh-dispatch on E2_MEDIUM
+        fin_cfg = build_finalizer_cloudbuild_config(
+            cloud_project="demo-proj-1",
+            gcs_bucket="demo-bench-bucket",
+            gcs_prefix="sweeps/sweep_20261213_01",
+            sweep_id="sweep_20261213_01",
+            finalizer_image="us-central1-docker.pkg.dev/demo-proj-1/swe-ai-bench/harness-claude@sha256:" + ("a" * 64),
+        )
+        self.assertEqual(fin_cfg["options"]["machineType"], "E2_MEDIUM")
+        fin_secrets = fin_cfg["availableSecrets"]["secretManager"]
+        self.assertEqual(len(fin_secrets), 1)
+        self.assertEqual(fin_secrets[0]["env"], "SWE_AI_BENCH_GH_DISPATCH_TOKEN")
+        self.assertEqual(
+            fin_secrets[0]["versionName"],
+            "projects/demo-proj-1/secrets/swe-ai-bench-gh-dispatch/versions/latest",
+        )
+        fin_yaml = render_cloudbuild_yaml(fin_cfg)
+        self.assertNotIn("swe-ai-bench-auth-", fin_yaml)
+        self.assertEqual(
+            fin_cfg["steps"][0]["args"][:3],
+            ["python3", "-m", "swe_ai_bench.cloud_finalizer"],
+        )
+
+    def test_build_truncated_git_bundle_anti_contamination_and_tag_ancestry(self) -> None:
+        from swe_ai_bench.cloud import build_truncated_git_bundle
+        from swe_ai_bench.models import TaskSpec
+
+        repo = self.tmp_dir / "source_repo"
+        repo.mkdir()
+        _git_run(repo, "init")
+        _git_run(repo, "config", "user.email", "bench@example.com")
+        _git_run(repo, "config", "user.name", "Bench")
+
+        (repo / "f.py").write_text("v = 1\n", encoding="utf-8")
+        _git_run(repo, "add", "f.py")
+        _git_run(repo, "commit", "-m", "c1")
+        _git_run(repo, "tag", "v1.0-ancestor")
+
+        (repo / "f.py").write_text("v = 2\n", encoding="utf-8")
+        _git_run(repo, "add", "f.py")
+        _git_run(repo, "commit", "-m", "c2 base")
+        base_sha = _git_run(repo, "rev-parse", "HEAD")
+
+        (repo / "f.py").write_text("v = 3\n", encoding="utf-8")
+        _git_run(repo, "add", "f.py")
+        _git_run(repo, "commit", "-m", "c3 future")
+        future_sha = _git_run(repo, "rev-parse", "HEAD")
+        _git_run(repo, "tag", "v2.0-future")
+
+        branch_before = _git_run(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        head_before = _git_run(repo, "rev-parse", "HEAD")
+
+        bundle_path = self.tmp_dir / "repo.bundle"
+        tasks = [TaskSpec(task_id="TASK-001", base_commit=base_sha, prompt="Fix")]
+        build_truncated_git_bundle(repo, tasks, bundle_path)
+
+        self.assertTrue(bundle_path.is_file())
+        # Original repo untouched, ephemeral refs cleaned
+        self.assertEqual(_git_run(repo, "rev-parse", "--abbrev-ref", "HEAD"), branch_before)
+        self.assertEqual(_git_run(repo, "rev-parse", "HEAD"), head_before)
+        remaining_refs = _git_run(repo, "for-each-ref", "refs/swe-ai-bench/")
+        self.assertEqual(remaining_refs, "")
+
+        # Verify bundle heads and cloned reachability
+        heads_out = _git_run(repo, "bundle", "list-heads", str(bundle_path))
+        self.assertIn("refs/swe-ai-bench/base/TASK-001", heads_out)
+        self.assertIn("refs/tags/v1.0-ancestor", heads_out)
+        self.assertNotIn("refs/tags/v2.0-future", heads_out)
+
+        from swe_ai_bench.sandbox import _clean_git_env
+
+        clean_env = _clean_git_env()
+        cloned = self.tmp_dir / "cloned_from_bundle"
+        subprocess.run(
+            ["git", "clone", "--no-checkout", str(bundle_path), str(cloned)],
+            env=clean_env,
+            check=True,
+            capture_output=True,
+        )
+        # Base commit exists; future commit MUST NOT exist
+        self.assertEqual(
+            subprocess.run(
+                ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                cwd=cloned,
+                env=clean_env,
+                capture_output=True,
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "cat-file", "-e", f"{future_sha}^{{commit}}"],
+                cwd=cloned,
+                env=clean_env,
+                capture_output=True,
+            ).returncode,
+            0,
+        )
+
+    def test_run_cloud_build_preflight_dry_run_hybrid_local_and_custom_harness(self) -> None:
+        from swe_ai_bench.cli import main as cli_main
+
+        repo = self.tmp_dir / "app_repo"
+        repo.mkdir()
+        _git_run(repo, "init")
+        _git_run(repo, "config", "user.email", "bench@example.com")
+        _git_run(repo, "config", "user.name", "Bench")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git_run(repo, "add", "app.py")
+        _git_run(repo, "commit", "-m", "c1")
+        base_sha = _git_run(repo, "rev-parse", "HEAD")
+        tasks_dir = _create_sample_tasks_dir(self.tmp_dir, base_sha, ("TASK-001", "TASK-002"))
+
+        matrix_file = self.tmp_dir / "matrix.json"
+        matrix_file.write_text(
+            json.dumps(
+                [
+                    {"tool": "antigravity", "model": "opus-5.5-high"},
+                    {"tool": "claude-code", "model": "claude-opus-5-5"},
+                    {"tool": "codex", "model": "gpt-5.4"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Missing secret fails fast with exit 2 before GCS upload or Cloud Build submit
+        calls_seen: list[list[str]] = []
+
+        def fake_gcloud_missing_codex(cmd: list[str], **kwargs):
+            calls_seen.append(list(cmd))
+            if cmd[:3] == ["gcloud", "secrets", "describe"] and cmd[3] == "swe-ai-bench-auth-codex":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="NOT_FOUND")
+            if cmd[:3] == ["gcloud", "projects", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="12345\n", stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"name":"ok"}', stderr="")
+            if cmd[:4] == ["gcloud", "secrets", "versions", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='[{"name":"1"}]', stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "get-iam-policy"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"bindings": [{"role": "roles/secretmanager.secretAccessor", "members": ["serviceAccount:12345@cloudbuild.gserviceaccount.com"]}]}),
+                    stderr="",
+                )
+            if cmd[:4] == ["gcloud", "secrets", "versions", "access"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"schema_version":"1","harness":"claude","mode":"oauth-token"}', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        err_buf = io.StringIO()
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud_missing_codex), patch("sys.stderr", err_buf):
+            rc = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "cloud-build",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--repo",
+                    str(repo),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--matrix",
+                    str(matrix_file),
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("swe-ai-bench cloud auth set codex", err_buf.getvalue())
+        self.assertFalse(any("storage" in c or "builds" in c for c in calls_seen))
+
+        # 2. Custom harness without image / --cloud-base-image exits 2
+        custom_matrix = self.tmp_dir / "custom_matrix.json"
+        custom_matrix.write_text(
+            json.dumps([{"tool": "my-custom-tool", "model": "m1", "argv": ["echo", "{prompt}"]}]),
+            encoding="utf-8",
+        )
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud_missing_codex):
+            rc = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "cloud-build",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--repo",
+                    str(repo),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--matrix",
+                    str(custom_matrix),
+                    "--cloud-dry-run",
+                ]
+            )
+        self.assertEqual(rc, 2)
+
+        # Custom harness WITH explicit image and no cloud_secret succeeds in dry-run
+        custom_matrix_with_img = self.tmp_dir / "custom_matrix_ok.json"
+        custom_matrix_with_img.write_text(
+            json.dumps(
+                [
+                    {
+                        "tool": "my-custom-tool",
+                        "model": "m1",
+                        "argv": ["echo", "{prompt}"],
+                        "image": "us-central1-docker.pkg.dev/demo-proj-1/swe-ai-bench/custom@sha256:" + ("f" * 64),
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud_missing_codex):
+            rc_custom_ok = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "cloud-build",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--repo",
+                    str(repo),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--matrix",
+                    str(custom_matrix_with_img),
+                    "--cloud-dry-run",
+                ]
+            )
+        self.assertEqual(rc_custom_ok, 0)
+
+        # 3. --cloud-dry-run + --cloud-hybrid-local antigravity + --cloud-image-tag java21
+        digest_map = {
+            "claude": "1" * 64,
+            "codex": "2" * 64,
+        }
+        dry_calls: list[list[str]] = []
+
+        def fake_gcloud_ok(cmd: list[str], **kwargs):
+            dry_calls.append(list(cmd))
+            if cmd[:5] == ["gcloud", "artifacts", "docker", "images", "describe"]:
+                img = cmd[5]
+                self.assertIn(":java21", img)
+                h = "claude" if "harness-claude" in img else "codex"
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"image_summary": {"digest": f"sha256:{digest_map[h]}"}}),
+                    stderr="",
+                )
+            if cmd[:3] == ["gcloud", "builds", "submit"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": f"build-{len(dry_calls)}"}), stderr="")
+            return fake_gcloud_missing_codex(cmd, **kwargs)
+
+        out_buf = io.StringIO()
+        with (
+            patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud_ok),
+            patch("swe_ai_bench.cloud.BenchmarkOrchestrator") as mock_orch,
+            patch("sys.stdout", out_buf),
+        ):
+            rc = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "cloud-build",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "gs://demo-bkt-1",
+                    "--repo",
+                    str(repo),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--matrix",
+                    str(matrix_file),
+                    "--cloud-hybrid-local",
+                    "antigravity",
+                    "--cloud-image-tag",
+                    "java21",
+                    "--cloud-dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        mock_orch.assert_not_called()  # dry-run does not execute local runs
+        self.assertFalse(any(c[:3] == ["gcloud", "storage", "cp"] or c[:3] == ["gcloud", "builds", "submit"] for c in dry_calls))
+        self.assertIn("gcloud builds submit --no-source", out_buf.getvalue())
+        self.assertIn("hybrid-local", out_buf.getvalue().lower())
+
+        # 4. Live async (--cloud-no-wait) + --cloud-hybrid-local + --cloud-finalize-dispatch
+        live_calls: list[list[str]] = []
+        uploaded_files: dict[str, bytes] = {}
+
+        def fake_gcloud_submit(cmd: list[str], **kwargs):
+            live_calls.append(list(cmd))
+            if cmd[:3] == ["gcloud", "storage", "cp"]:
+                src, dst = cmd[3], cmd[4]
+                if not src.startswith("gs://"):
+                    uploaded_files[dst] = Path(src).read_bytes()
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"name":"ok"}', stderr="")
+            return fake_gcloud_ok(cmd, **kwargs)
+
+        local_out = self.tmp_dir / "hybrid_out"
+        with (
+            patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud_submit),
+            patch("swe_ai_bench.cloud.BenchmarkOrchestrator") as mock_orch,
+        ):
+            mock_orch.return_value.run_all.return_value = []
+            rc = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "cloud-build",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--repo",
+                    str(repo),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--output-dir",
+                    str(local_out),
+                    "--matrix",
+                    str(matrix_file),
+                    "--cloud-hybrid-local",
+                    "antigravity",
+                    "--cloud-image-tag",
+                    "java21",
+                    "--cloud-finalize-dispatch",
+                    "example-org/swe-ai-bench",
+                    "--cloud-artifacts",
+                    "minimal",
+                    "--cloud-max-parallel",
+                    "2",
+                    "--cloud-no-wait",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        # Hybrid-local ran antigravity with isolate_global_config=True
+        mock_orch.assert_called_once()
+        orch_kwargs = mock_orch.call_args.kwargs
+        self.assertEqual([e.tool for e in orch_kwargs["matrix"]], ["antigravity"])
+        self.assertTrue(orch_kwargs["isolate_global_config"])
+        # Cloud Build submitted 2 worker shards (claude, codex; max-parallel=2) + 1 finalizer = 3
+        submit_cmds = [c for c in live_calls if c[:3] == ["gcloud", "builds", "submit"]]
+        self.assertEqual(len(submit_cmds), 3)
+        self.assertTrue(any(k.endswith("/inputs/finalizer.json") for k in uploaded_files))
+
+        # 5. --cloud-wait polls cloud_status and runs cloud_merge automatically
+        with (
+            patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_gcloud_submit),
+            patch("swe_ai_bench.cloud.cloud_status", return_value=0) as mock_st,
+            patch("swe_ai_bench.cloud.cloud_merge", return_value=0) as mock_mg,
+        ):
+            rc_wait = cli_main(
+                [
+                    "run",
+                    "--backend",
+                    "cloud-build",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--repo",
+                    str(repo),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                    "--output-dir",
+                    str(local_out),
+                    "--matrix",
+                    str(custom_matrix_with_img),
+                    "--cloud-wait",
+                ]
+            )
+        self.assertEqual(rc_wait, 0)
+        mock_st.assert_called_once()
+        mock_mg.assert_called_once()
+
+    def test_cloud_prebake_status_merge_and_leaderboard_run(self) -> None:
+        from swe_ai_bench.cli import main as cli_main
+        from swe_ai_bench.cloud_schemas import FinalizerManifest, ShardManifest
+        from swe_ai_bench.models import (
+            BenchmarkRunRecord,
+            CorrectnessMetrics,
+            EconomicsMetrics,
+            EfficiencyMetrics,
+            HygieneMetrics,
+            RunMeta,
+        )
+
+        # 1. cloud prebake --target-dockerfile --image-tag java21
+        overlay_df = self.tmp_dir / "bench.Dockerfile"
+        overlay_df.write_text("ARG BASE_IMAGE=swe-ai-bench-base:latest\nFROM ${BASE_IMAGE}\nRUN true\n", encoding="utf-8")
+        prebake_calls: list[list[str]] = []
+
+        def fake_prebake_gcloud(cmd: list[str], **kwargs):
+            prebake_calls.append(list(cmd))
+            if cmd[:3] == ["gcloud", "builds", "submit"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "pb-1"}), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_prebake_gcloud):
+            rc = cli_main(
+                [
+                    "cloud",
+                    "prebake",
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--harness",
+                    "all",
+                    "--target-dockerfile",
+                    str(overlay_df),
+                    "--image-tag",
+                    "java21",
+                    "--no-promote-latest",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(c[:3] == ["gcloud", "builds", "submit"] for c in prebake_calls))
+        self.assertFalse(any(c[:4] == ["gcloud", "artifacts", "docker", "tags"] for c in prebake_calls))
+
+        # 2. cloud status --shard requires --cloud-project (exit 2)
+        self.assertEqual(
+            cli_main(["cloud", "status", "--sweep-id", "sweep_20261213_01", "--cloud-bucket", "demo-bkt-1", "--shard", "s0"]),
+            2,
+        )
+
+        status_payload = {
+            "sweep_id": "sweep_20261213_01",
+            "shard_id": "claude:m1:s0",
+            "config_id": "claude:m1",
+            "harness": "claude",
+            "cloud_build_id": "cb-shard-0",
+            "state": "COMPLETE",
+            "tasks_total": 1,
+            "tasks_completed": 1,
+            "tasks_passed": 1,
+            "harness_image": "harness-claude@sha256:" + ("a" * 64),
+            "harness_version": "1.2.3",
+            "updated_at": "2026-12-13T02:00:00Z",
+            "error": None,
+        }
+
+        def fake_status_gcloud(cmd: list[str], **kwargs):
+            if cmd[:3] == ["gcloud", "storage", "ls"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/status/claude:m1:s0.json\n",
+                    stderr="",
+                )
+            if cmd[:3] == ["gcloud", "storage", "cat"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(status_payload), stderr="")
+            if cmd[:3] == ["gcloud", "builds", "log"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="build log line\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        status_out = io.StringIO()
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_status_gcloud), patch("sys.stdout", status_out):
+            rc = cli_main(
+                [
+                    "cloud",
+                    "status",
+                    "--sweep-id",
+                    "sweep_20261213_01",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--shard",
+                    "claude:m1:s0",
+                    "--cloud-project",
+                    "demo-proj-1",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("COMPLETE", status_out.getvalue())
+        self.assertIn("build log line", status_out.getvalue())
+
+        # 3. cloud merge --include-artifacts path confinement & (task, config_id, trial_index) dedup
+        def _make_rec(task: str, cfg: str, tool: str, backend: str = "cloud-build") -> BenchmarkRunRecord:
+            return BenchmarkRunRecord(
+                benchmark_run_id=f"{cfg}-{task}",
+                timestamp="2026-12-13T02:00:00Z",
+                meta=RunMeta(
+                    repo_path="/workspace/repo",
+                    base_commit="abc",
+                    task=task,
+                    tool=tool,
+                    model="m1",
+                    config_id=cfg,
+                    execution_backend=backend,
+                ),
+                correctness=CorrectnessMetrics(True, 1, 0, 0, 0),
+                efficiency=EfficiencyMetrics(2, 0, 2, 1, 0.5, 1.0),
+                economics=EconomicsMetrics(100, 50, 2.0, 3.0, False, 0.01),
+                hygiene=HygieneMetrics(2, 1, 3, 1.0, 0, 0),
+            )
+
+        merge_out = self.tmp_dir / "merge_out"
+        merge_out.mkdir()
+        # Local hybrid record already in merge_out/results.jsonl
+        local_rec = _make_rec("TASK-001", "antigravity:m1", "antigravity", backend="local")
+        (merge_out / "results.jsonl").write_text(local_rec.to_json() + "\n", encoding="utf-8")
+
+        remote_rec_1 = _make_rec("TASK-001", "claude:m1", "claude")
+        remote_rec_dup = _make_rec("TASK-001", "claude:m1", "claude")
+
+        def fake_merge_gcloud(cmd: list[str], **kwargs):
+            if cmd[:3] == ["gcloud", "storage", "ls"] and "/results/" in cmd[3]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "gs://demo-bkt-1/sweeps/sweep_20261213_01/results/shard-0.jsonl\n"
+                        "gs://demo-bkt-1/sweeps/sweep_20261213_01/results/shard-dup.jsonl\n"
+                    ),
+                    stderr="",
+                )
+            if cmd[:3] == ["gcloud", "storage", "ls"] and "/artifacts/" in cmd[3]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/artifacts/shard-0/run-1/stdout.log\n",
+                    stderr="",
+                )
+            if cmd[:3] == ["gcloud", "storage", "cp"]:
+                src, dst = cmd[3], Path(cmd[4])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.endswith("shard-0.jsonl"):
+                    dst.write_text(remote_rec_1.to_json() + "\n", encoding="utf-8")
+                elif src.endswith("shard-dup.jsonl"):
+                    dst.write_text(remote_rec_dup.to_json() + "\n", encoding="utf-8")
+                elif src.endswith("stdout.log"):
+                    dst.write_text("agent log", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_merge_gcloud):
+            rc = cli_main(
+                [
+                    "cloud",
+                    "merge",
+                    "--sweep-id",
+                    "sweep_20261213_01",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--output-dir",
+                    str(merge_out),
+                    "--include-artifacts",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue((merge_out / "report.md").is_file())
+        self.assertTrue((merge_out / "report.html").is_file())
+        merged_lines = [ln for ln in (merge_out / "results.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(merged_lines), 2)  # deduped remote + 1 local hybrid
+        self.assertTrue((merge_out / "runs" / "shard-0" / "run-1" / "stdout.log").is_file())
+
+        # Path traversal in GCS artifact object name must be rejected
+        def fake_traversal_gcloud(cmd: list[str], **kwargs):
+            if cmd[:3] == ["gcloud", "storage", "ls"] and "/artifacts/" in cmd[3]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="gs://demo-bkt-1/sweeps/sweep_20261213_01/artifacts/../../etc/passwd\n",
+                    stderr="",
+                )
+            return fake_merge_gcloud(cmd, **kwargs)
+
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_traversal_gcloud):
+            rc_trav = cli_main(
+                [
+                    "cloud",
+                    "merge",
+                    "--sweep-id",
+                    "sweep_20261213_01",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--output-dir",
+                    str(merge_out),
+                    "--include-artifacts",
+                ]
+            )
+        self.assertEqual(rc_trav, 2)
+
+        # 4. cloud leaderboard-run packages Python + Go suites into inputs/suites/<lang>/ + ShardManifest + FinalizerManifest
+        py_repo = self.tmp_dir / "py_repo"
+        go_repo = self.tmp_dir / "go_repo"
+        for rdir, fname in ((py_repo, "m.py"), (go_repo, "m.go")):
+            rdir.mkdir()
+            _git_run(rdir, "init")
+            _git_run(rdir, "config", "user.email", "bench@example.com")
+            _git_run(rdir, "config", "user.name", "Bench")
+            (rdir / fname).write_text("// code\n", encoding="utf-8")
+            _git_run(rdir, "add", fname)
+            _git_run(rdir, "commit", "-m", "init")
+
+        py_sha = _git_run(py_repo, "rev-parse", "HEAD")
+        go_sha = _git_run(go_repo, "rev-parse", "HEAD")
+        py_tasks = _create_sample_tasks_dir(self.tmp_dir / "py", py_sha, ("PY-001",))
+        go_tasks = _create_sample_tasks_dir(self.tmp_dir / "go", go_sha, ("GO-001",))
+
+        suite_manifest = self.tmp_dir / "suites.json"
+        suite_manifest.write_text(
+            json.dumps(
+                {
+                    "suites": [
+                        {"language": "python", "repo_slug": "org/py-repo", "repo_path": str(py_repo), "tasks_dir": str(py_tasks)},
+                        {"language": "go", "repo_slug": "org/go-repo", "repo_path": str(go_repo), "tasks_dir": str(go_tasks)},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        lb_matrix = self.tmp_dir / "lb_matrix.json"
+        lb_matrix.write_text(
+            json.dumps(
+                [
+                    {"tool": "agy", "model": "gemini-4-neon-medium"},
+                    {"tool": "claude-code", "model": "opus-5.5-high"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        lt_cfg = self.tmp_dir / "litellm-models.yaml"
+        lt_cfg.write_text("model_list: []\n", encoding="utf-8")
+
+        lb_uploads: dict[str, bytes] = {}
+        lb_submits: list[list[str]] = []
+
+        def fake_lb_gcloud(cmd: list[str], **kwargs):
+            if cmd[:3] == ["gcloud", "storage", "cp"]:
+                src, dst = cmd[3], cmd[4]
+                if not src.startswith("gs://"):
+                    lb_uploads[dst] = Path(src).read_bytes()
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:4] == ["gcloud", "artifacts", "docker", "images"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"image_summary": {"digest": "sha256:" + ("e" * 64)}}),
+                    stderr="",
+                )
+            if cmd[:3] == ["gcloud", "builds", "submit"]:
+                lb_submits.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": f"lb-build-{len(lb_submits)}"}), stderr="")
+            if cmd[:3] == ["gcloud", "projects", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="12345\n", stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "describe"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"name":"ok"}', stderr="")
+            if cmd[:4] == ["gcloud", "secrets", "versions", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='[{"name":"1"}]', stderr="")
+            if cmd[:3] == ["gcloud", "secrets", "get-iam-policy"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"bindings": [{"role": "roles/secretmanager.secretAccessor", "members": ["serviceAccount:12345@cloudbuild.gserviceaccount.com"]}]}),
+                    stderr="",
+                )
+            if cmd[:4] == ["gcloud", "secrets", "versions", "access"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"schema_version":"1","harness":"claude","mode":"litellm"}', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("swe_ai_bench.cloud._run_gcloud", side_effect=fake_lb_gcloud):
+            rc = cli_main(
+                [
+                    "cloud",
+                    "leaderboard-run",
+                    "--suite-manifest",
+                    str(suite_manifest),
+                    "--matrix",
+                    str(lb_matrix),
+                    "--cloud-project",
+                    "demo-proj-1",
+                    "--cloud-bucket",
+                    "demo-bkt-1",
+                    "--trigger-reason",
+                    "cli_upgrade",
+                    "--cloud-finalize-dispatch",
+                    "example-org/swe-ai-bench",
+                    "--litellm-config",
+                    str(lt_cfg),
+                    "--sweep-id",
+                    "sweep_20261213_lb1",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        # 4 worker shards (2 suites x 2 configs) + 1 finalizer = 5
+        self.assertEqual(len(lb_submits), 5)
+        self.assertIn("gs://demo-bkt-1/sweeps/sweep_20261213_lb1/inputs/suites/python/repo.bundle", lb_uploads)
+        self.assertIn("gs://demo-bkt-1/sweeps/sweep_20261213_lb1/inputs/suites/go/repo.bundle", lb_uploads)
+        self.assertIn("gs://demo-bkt-1/sweeps/sweep_20261213_lb1/inputs/litellm-models.yaml", lb_uploads)
+        fin_bytes = lb_uploads["gs://demo-bkt-1/sweeps/sweep_20261213_lb1/inputs/finalizer.json"]
+        fin_obj = FinalizerManifest.from_dict(json.loads(fin_bytes.decode("utf-8")))
+        self.assertEqual(len(fin_obj.worker_build_ids), 4)
+        self.assertEqual({s.language for s in fin_obj.suites}, {"python", "go"})
+        shard_manifests = [
+            ShardManifest.from_dict(json.loads(v.decode("utf-8")))
+            for k, v in lb_uploads.items()
+            if "/inputs/shards/" in k
+        ]
+        self.assertEqual(len(shard_manifests), 4)
+        self.assertTrue(any(m.litellm_config_rel == "inputs/litellm-models.yaml" for m in shard_manifests))
+
+
+
 if __name__ == "__main__":
     unittest.main()
