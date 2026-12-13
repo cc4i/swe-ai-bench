@@ -7,7 +7,7 @@ status: final
 # PR Review Audit Report
 
 **Pull Request**: Branch `feat/cloud-build-remote-runner-and-prebaked-harnesses` (Phase 1 -> `main`)  
-**Linked Plan**: [`2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md`](../plans/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md) (`shipped: 90e7bd5`)  
+**Linked Plan**: [`2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md`](../plans/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-phase-1-plan.md) (`shipped: a8aac81`)  
 **Reviewer**: Fresh-context Stage 4 `verifier` + Stateless Goldfish `adversarial-review` (Pass 1 + Pass 2)  
 **Date**: 2026-12-13  
 **Verdict**: PASS
