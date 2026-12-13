@@ -4,16 +4,17 @@ set -euo pipefail
 # Never trace credential materialization
 set +x
 
-CREDS_DIR="/dev/shm/swe-ai-bench-creds"
-if [ ! -d /dev/shm ] && [ -n "${SWE_AI_BENCH_CREDS_DIR:-}" ]; then
-  CREDS_DIR="${SWE_AI_BENCH_CREDS_DIR}"
+CREDS_DIR="${SWE_AI_BENCH_CREDS_DIR:-/dev/shm/swe-ai-bench-creds}"
+if [ "$CREDS_DIR" = "/" ]; then
+  echo "Refusing unsafe SWE_AI_BENCH_CREDS_DIR=/" >&2
+  exit 2
 fi
 
 mkdir -p "$CREDS_DIR"
 chmod 0700 "$CREDS_DIR"
 
 cleanup_creds() {
-  rm -rf "$CREDS_DIR" /dev/shm/swe-ai-bench-creds
+  rm -rf "$CREDS_DIR"
 }
 trap cleanup_creds EXIT
 
