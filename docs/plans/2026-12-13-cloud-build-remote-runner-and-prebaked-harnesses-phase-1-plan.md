@@ -1,7 +1,8 @@
 ---
 slug: cloud-build-remote-runner-and-prebaked-harnesses
 kind: plan
-status: in-progress
+status: shipped
+shipped: 90e7bd5
 approved_by: @cc4i
 approved_on: 2026-12-13
 parent: docs/specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-design.md
@@ -105,7 +106,7 @@ parent: docs/specs/2026-12-13-cloud-build-remote-runner-and-prebaked-harnesses-d
   - **Live End-to-End Cloud Build Sweep Drill**: Supply runtime GCP coordinates strictly via untracked shell env vars/CLI args (zero committed project IDs, bucket names, or registries in repo or git diff); run `--cloud-dry-run` first (verify truncated `repo.bundle` excludes future commits and each shard binds strictly one `availableSecrets` secret), then execute a live 1-task sweep via `swe-ai-bench run --backend cloud-build --cloud-project "$DRILL_GCP_PROJECT" --cloud-bucket "$DRILL_GCS_BUCKET" --cloud-wait` across `claude` (loopback LiteLLM `127.0.0.1:4000` or configured mode) and `agy`, verifying live `cloud status --shard`, stdlib GCE Metadata ADC GCS uploads, pre-agent GCS dep cache hydration, `cloud merge --include-artifacts` deduplication + `RunMeta` cloud provenance (`execution_backend="cloud-build"`, `cloud_build_id`, `harness_image@sha256`, `harness_version`), generated `report.md`/`report.html`, and zero leaked GCP IDs/secrets across tracked files (`git status`), `git diff`, or drill outputs.
 
 ### Execution Group 6: Ship (Stage 5, `pr-review` only)
-- [ ] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
+- [x] **Ship**: `pr-review` ticks this box and, in the same edit, sets `status: shipped` and `shipped: <sha>` (the implementation commit) on the feature branch before the merge. The engineer never ticks it.
 
 ---
 
