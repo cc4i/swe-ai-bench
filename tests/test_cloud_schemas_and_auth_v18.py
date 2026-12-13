@@ -1255,7 +1255,7 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
             rc = cli_main(["cloud", "auth", "check", "--harness", "all", "--cloud-project", "demo-proj-1"])
             self.assertEqual(rc, 0)
 
-            # 5. claude vertex-adc rejections + happy path + aiplatform.user check
+            # 5. claude & agy vertex-adc rejections + happy paths + aiplatform.user/admin check
             self.assertEqual(
                 cli_main(["cloud", "auth", "set", "codex", "--mode", "vertex-adc", "--cloud-project", "demo-proj-1"]),
                 2,
@@ -1267,6 +1267,23 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                         "auth",
                         "set",
                         "claude",
+                        "--mode",
+                        "vertex-adc",
+                        "--from-env",
+                        "SOME_VAR",
+                        "--cloud-project",
+                        "demo-proj-1",
+                    ]
+                ),
+                2,
+            )
+            self.assertEqual(
+                cli_main(
+                    [
+                        "cloud",
+                        "auth",
+                        "set",
+                        "agy",
                         "--mode",
                         "vertex-adc",
                         "--from-env",
@@ -1301,9 +1318,45 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     "CLOUD_ML_REGION": "us-east5",
                 },
             )
+            rc_agy_vtx = cli_main(
+                [
+                    "cloud",
+                    "auth",
+                    "set",
+                    "agy",
+                    "--mode",
+                    "vertex-adc",
+                    "--vertex-region",
+                    "global",
+                    "--cloud-project",
+                    "demo-proj-1",
+                ]
+            )
+            self.assertEqual(rc_agy_vtx, 0)
+            env_agy_vtx = CredentialEnvelope.from_json(stored_secrets["swe-ai-bench-auth-agy"]["versions"][-1]["payload"])
+            self.assertEqual(env_agy_vtx.harness, "agy")
+            self.assertEqual(env_agy_vtx.mode, "vertex-adc")
+            self.assertEqual(
+                env_agy_vtx.env_vars,
+                {
+                    "AGY_ADC_AUTH": "1",
+                    "GOOGLE_CLOUD_PROJECT": "demo-proj-1",
+                    "GOOGLE_CLOUD_LOCATION": "global",
+                },
+            )
+            self.assertEqual(len(env_agy_vtx.files), 1)
+            self.assertEqual(env_agy_vtx.files[0].rel_path, settings_rel)
+            self.assertEqual(
+                json.loads(base64.b64decode(env_agy_vtx.files[0].content_b64).decode("utf-8")),
+                {"gcp": {"project": "demo-proj-1", "location": "global"}},
+            )
             with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "1"}):
                 self.assertEqual(
                     cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
+                    0,
+                )
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "check", "--harness", "agy", "--cloud-project", "demo-proj-1"]),
                     0,
                 )
             with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "admin"}):
@@ -1311,9 +1364,17 @@ class TestCloudControllerAndCliV18(unittest.TestCase):
                     cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
                     0,
                 )
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "check", "--harness", "agy", "--cloud-project", "demo-proj-1"]),
+                    0,
+                )
             with patch.dict(os.environ, {"TEST_HAS_AIPLATFORM_ROLE": "0"}):
                 self.assertEqual(
                     cli_main(["cloud", "auth", "check", "--harness", "claude", "--cloud-project", "demo-proj-1"]),
+                    1,
+                )
+                self.assertEqual(
+                    cli_main(["cloud", "auth", "check", "--harness", "agy", "--cloud-project", "demo-proj-1"]),
                     1,
                 )
 

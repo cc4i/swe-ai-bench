@@ -385,24 +385,45 @@ def _build_credential_envelope(
         )
 
     if mode == "vertex-adc":
-        if harness != "claude":
-            raise CloudValidationError("--mode vertex-adc is supported for 'claude' only.")
+        if harness not in {"claude", "agy"}:
+            raise CloudValidationError("--mode vertex-adc is supported for 'claude' or 'agy' only.")
         if from_env or from_file or from_home or use_stdin:
             raise CloudValidationError(
                 "--mode vertex-adc does not accept --from-env, --from-file, --from-home, or --stdin."
             )
         region_val = (vertex_region or "global").strip() or "global"
+        if harness == "claude":
+            return CredentialEnvelope.from_dict(
+                {
+                    "schema_version": "1",
+                    "harness": "claude",
+                    "mode": "vertex-adc",
+                    "env_vars": {
+                        "CLAUDE_CODE_USE_VERTEX": "1",
+                        "ANTHROPIC_VERTEX_PROJECT_ID": cloud_project,
+                        "CLOUD_ML_REGION": region_val,
+                    },
+                    "files": [],
+                }
+            )
+        settings_payload = (json.dumps({"gcp": {"project": cloud_project, "location": region_val}}) + "\n").encode("utf-8")
         return CredentialEnvelope.from_dict(
             {
                 "schema_version": "1",
-                "harness": "claude",
+                "harness": "agy",
                 "mode": "vertex-adc",
                 "env_vars": {
-                    "CLAUDE_CODE_USE_VERTEX": "1",
-                    "ANTHROPIC_VERTEX_PROJECT_ID": cloud_project,
-                    "CLOUD_ML_REGION": region_val,
+                    "AGY_ADC_AUTH": "1",
+                    "GOOGLE_CLOUD_PROJECT": cloud_project,
+                    "GOOGLE_CLOUD_LOCATION": region_val,
                 },
-                "files": [],
+                "files": [
+                    {
+                        "rel_path": _AGY_SETTINGS_REL,
+                        "content_b64": base64.b64encode(settings_payload).decode("ascii"),
+                        "mode_octal": "0600",
+                    }
+                ],
             }
         )
 
@@ -665,8 +686,8 @@ def cloud_auth_set(
     if norm_harness == "agy" and mode == "auth-bundle" and from_home and sys.platform == "darwin":
         print(
             "Warning: on macOS, 'agy login' stores OAuth tokens in macOS Keychain, which cannot be exported to Linux Cloud Build containers. "
-            f"For headless Cloud Build runs, prefer: swe-ai-bench cloud auth set agy --mode api-key --from-env GEMINI_API_KEY --cloud-project {proj} "
-            "(or bundle auth files created on Linux).",
+            f"For headless Cloud Build runs, prefer: swe-ai-bench cloud auth set agy --mode vertex-adc --vertex-region global --cloud-project {proj} "
+            f"(or --mode api-key --from-env GEMINI_API_KEY --cloud-project {proj}, or bundle auth files created on Linux).",
             file=sys.stderr,
         )
     return 0

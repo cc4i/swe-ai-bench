@@ -322,9 +322,10 @@ Example `examples/matrix.example.json`:
 
 ```bash
 # 1. Attach per-harness credentials into Secret Manager (zero secrets in repo/images/GCS)
-swe-ai-bench cloud auth set claude --mode litellm --from-env GEMINI_API_KEY --cloud-project "$GCP_PROJECT"
-swe-ai-bench cloud auth set agy --mode auth-bundle --from-home --cloud-project "$GCP_PROJECT"
-swe-ai-bench cloud auth check --harness all --cloud-project "$GCP_PROJECT"
+swe-ai-bench cloud auth set claude --mode vertex-adc --vertex-region global --cloud-project "$GCP_PROJECT"
+swe-ai-bench cloud auth set agy --mode vertex-adc --vertex-region global --cloud-project "$GCP_PROJECT"
+swe-ai-bench cloud auth check --harness claude --cloud-project "$GCP_PROJECT"
+swe-ai-bench cloud auth check --harness agy --cloud-project "$GCP_PROJECT"
 
 # 2. (Optional) Prebake base/harness images or a target-repo OS overlay across all harnesses
 swe-ai-bench cloud prebake --cloud-project "$GCP_PROJECT" --harness all
