@@ -17,6 +17,7 @@ Use this skill to convert `docs/intent/YYYY-MM-DD-[feature-slug]-intent.md` into
    - Apply `secure-api-design` skill rules (auth, rate limiting, zero-PII logging).
    - Include a Mermaid system architecture diagram (`flowchart`) in Section 3.1 showing component boundaries, trust boundaries, and data stores.
    - Include a Mermaid sequence diagram (`sequenceDiagram`) in Section 3.2 for complicated multi-step, async, cross-service, or branching flows (or state explicit `N/A: single-hop flow covered by Section 3.1` for trivial single-hop CRUD).
+   - Enforce Mermaid syntax hygiene across all spec diagrams: never put a literal `;` in a `sequenceDiagram` line (Mermaid's lexer treats `;` as a statement terminator even inside quotes), never wrap `sequenceDiagram` participant aliases, `alt`/`else`/`loop`/`par`/`and` headers, or message bodies in double quotes `"..."`, avoid arrow tokens (`->`/`-->`/`->>`/`-->>`) inside message text, and use `{placeholder}` instead of `<placeholder>` in Mermaid labels.
    - Every requirement MUST contain testable `Given / When / Then` acceptance criteria covering happy paths, auth/forbidden failures, malformed/boundary inputs, and timeouts.
 4. **Zero-Decision Readiness & Save**:
    - Resolve schema, route, and edge-case choices inside the spec so downstream plans obey the Zero-Decision Rule.
@@ -31,7 +32,7 @@ Use this skill to convert `docs/intent/YYYY-MM-DD-[feature-slug]-intent.md` into
 
 ## Output checklist
 - [ ] `status: draft`, slug equals the intent's.
-- [ ] §3.1 flowchart and §3.2 sequence (or explicit N/A).
+- [ ] §3.1 flowchart and §3.2 sequence (or explicit N/A), free of `;`, unquoted `sequenceDiagram` lines, and `{placeholder}` notation.
 - [ ] Gherkin for every requirement, including failure cases.
 - [ ] §4 Alternatives and §5 Risks filled.
 - [ ] Zero open decisions.

@@ -14,6 +14,16 @@ Order entries newest first. Add new post-mortems at the top with date, root caus
 
 ---
 
+## 2026-12-13: Mermaid `sequenceDiagram` Semicolon & Quoting Parse Errors
+
+**2026-12-13.** Rendered Mermaid `sequenceDiagram` blocks failed repeatedly with `Parse error ... Expecting ..._ARROW..., got 'NEWLINE'` (most recently at `CI-->>GH: "Fail closed; abort publish"` -> `else "Verification passes"`).
+
+- **Root cause:** (1) Mermaid's `sequenceDiagram` lexer treats `;` as a hard statement terminator even inside `"..."`, splitting the message mid-line before the next line and breaking `else`/`alt` parsing; (2) flowchart-style double quotes `"..."` were applied to `sequenceDiagram` aliases, `alt`/`else`/`loop`/`par`/`and` headers, and messages, where quotes do not escape `;` or `#`; (3) `.sdlc/scripts/check_docs_chain.py` only checked for presence of `sequenceDiagram` and did not lint syntax hazards (`;`, quotes, raw `<placeholder>`, arrows inside messages, unbalanced `end`).
+- **Why tests missed it:** `check_docs_chain.py` verified block headers with regex rather than validating sequence diagram token hazards or rendering via Mermaid CLI (`mmdc` is not installed locally).
+- **Permanent guard:** Added explicit Mermaid `sequenceDiagram` hygiene rules to `.agents/skills/spec-architect/SKILL.md` (`no ;`, unquoted lines, no arrow tokens inside message text, `{placeholder}` instead of `<placeholder>`); follow up with a mechanical `sequenceDiagram` syntax lint check inside `.sdlc/scripts/check_docs_chain.py` once code edits are unblocked after draft spec approval.
+
+---
+
 ## 2026-12-10: Live CLI Adapter, Brain Directory & Sandbox `.venv` Validation
 
 **2026-12-10.** End-to-end Quickstart validation against an external polyglot repository surfaced 10 defects across `AntigravityAdapter` (`agy`) flags/slugs, brain discovery, `.venv` teardown timing, pricing aliases, and report timeout visibility that passed mocked unit tests.
