@@ -1,0 +1,229 @@
+name: Prebake Harness Images
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Release tag triggering prebake (e.g. v1.8.0)"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      claude_changed:
+        description: "Whether the claude harness image changed and promoted :latest"
+        value: ${{ jobs.prebake.outputs.claude_changed }}
+      agy_changed:
+        description: "Whether the agy harness image changed and promoted :latest"
+        value: ${{ jobs.prebake.outputs.agy_changed }}
+      release_promoted:
+        description: "Whether a release-triggered prebake promoted :latest images"
+        value: ${{ jobs.prebake.outputs.release_promoted }}
+  workflow_dispatch:
+    inputs:
+      harnesses:
+        description: "Comma-separated harnesses to check/build (claude,codex,agy or all)"
+        required: false
+        type: string
+        default: "all"
+      image_tag:
+        description: "Optional custom tag override"
+        required: false
+        type: string
+        default: ""
+      force_rebuild:
+        description: "Force rebuild regardless of OCI label match"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: prebake-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prebake:
+    name: Check Upstream Versions, Build, Smoke, and Promote
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      claude_changed: ${{ steps.run-prebake.outputs.claude_changed }}
+      agy_changed: ${{ steps.run-prebake.outputs.agy_changed }}
+      release_promoted: ${{ steps.run-prebake.outputs.release_promoted }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.sha }}
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Check GCP Secret Configuration
+        id: check-gcp
+        env:
+          GCP_WIF_PROVIDER: ${{ secrets.GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          GCP_ARTIFACT_REGISTRY: ${{ secrets.GCP_ARTIFACT_REGISTRY }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GCP_WIF_PROVIDER:-}" ] && [ -n "${GCP_SERVICE_ACCOUNT:-}" ] && [ -n "${GCP_ARTIFACT_REGISTRY:-}" ] && [ -n "${GCP_PROJECT_ID:-}" ]; then
+            echo "gcp_configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gcp_configured=false" >> "$GITHUB_OUTPUT"
+            echo "claude_changed=false" >> "$GITHUB_OUTPUT"
+            echo "agy_changed=false" >> "$GITHUB_OUTPUT"
+            echo "release_promoted=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud CLI
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Check Harness Versions, Build via Cloud Build, Smoke Check, and Promote
+        id: run-prebake
+        if: steps.check-gcp.outputs.gcp_configured == 'true'
+        env:
+          GCP_ARTIFACT_REGISTRY: ${{ secrets.GCP_ARTIFACT_REGISTRY }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_HARNESSES: ${{ inputs.harnesses || 'all' }}
+          CUSTOM_IMAGE_TAG: ${{ inputs.image_tag || '' }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+        run: |
+          set -euo pipefail
+
+          HARNESS_ARG="$INPUT_HARNESSES"
+          if [ "$HARNESS_ARG" = "all" ] || [ -z "$HARNESS_ARG" ]; then
+            HARNESS_ARG="claude,codex,agy"
+          fi
+
+          FORCE_FLAG=""
+          if [ -n "$RELEASE_TAG" ] || [ "$FORCE_REBUILD" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+
+          MATRIX_JSON=$(python3 scripts/check_harness_versions.py \
+            --registry "$GCP_ARTIFACT_REGISTRY" \
+            --harnesses "$HARNESS_ARG" \
+            $FORCE_FLAG)
+          echo "$MATRIX_JSON"
+
+          REBUILD_LIST=$(python3 -c 'import json,sys; print(" ".join(json.loads(sys.argv[1])["rebuild_harnesses"]))' "$MATRIX_JSON")
+          if [ -z "$REBUILD_LIST" ]; then
+            echo "All harness images match upstream versions; no rebuild required."
+            echo "claude_changed=false" >> "$GITHUB_OUTPUT"
+            echo "agy_changed=false" >> "$GITHUB_OUTPUT"
+            echo "release_promoted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PKG_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          PKG_TAG="${RELEASE_TAG:-v${PKG_VER}}"
+          SHA7=$(git rev-parse --short=7 HEAD)
+          BASE_TAG="${CUSTOM_IMAGE_TAG:-${PKG_TAG}-base-${SHA7}}"
+          BASE_IMAGE="${GCP_ARTIFACT_REGISTRY}/base:${BASE_TAG}"
+
+          # Build base image via Cloud Build
+          CB_BASE=$(mktemp -t cb-base-XXXX.yaml)
+          cat > "$CB_BASE" <<EOF
+          steps:
+            - name: gcr.io/cloud-builders/docker
+              args: ["build", "-f", "docker/Dockerfile.base", "-t", "${BASE_IMAGE}", "."]
+          images: ["${BASE_IMAGE}"]
+          EOF
+          gcloud builds submit --project "$GCP_PROJECT_ID" --config "$CB_BASE" .
+          rm -f "$CB_BASE"
+
+          CLAUDE_CHANGED="false"
+          AGY_CHANGED="false"
+
+          for H in $REBUILD_LIST; do
+            CLI_VER=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["versions"][sys.argv[2]])' "$MATRIX_JSON" "$H")
+            SAFE_CLI_VER=$(echo "$CLI_VER" | tr -c 'A-Za-z0-9._-' '-')
+            IMMUTABLE_TAG="${CUSTOM_IMAGE_TAG:-${PKG_TAG}-${H}-${SAFE_CLI_VER}-${SHA7}}"
+            TARGET_IMAGE="${GCP_ARTIFACT_REGISTRY}/harness-${H}:${IMMUTABLE_TAG}"
+
+            case "$H" in
+              claude)
+                HARNESS_SMOKE="claude --version && claude --help >/dev/null && /opt/litellm-venv/bin/litellm --help >/dev/null && test -f /etc/swe-ai-bench/litellm-models.yaml"
+                ;;
+              codex)
+                HARNESS_SMOKE="codex --version && codex exec --help >/dev/null"
+                ;;
+              agy)
+                HARNESS_SMOKE="agy --version && agy --help >/dev/null"
+                ;;
+            esac
+
+            CB_HARNESS=$(mktemp -t cb-harness-XXXX.yaml)
+            cat > "$CB_HARNESS" <<EOF
+          steps:
+            - name: gcr.io/cloud-builders/docker
+              args:
+                - build
+                - -f
+                - docker/Dockerfile.${H}
+                - --build-arg
+                - BASE_IMAGE=${BASE_IMAGE}
+                - --build-arg
+                - HARNESS_VERSION=${CLI_VER}
+                - --build-arg
+                - PACKAGE_VERSION=${PKG_VER}
+                - -t
+                - ${TARGET_IMAGE}
+                - .
+            - name: gcr.io/cloud-builders/docker
+              args: ["push", "${TARGET_IMAGE}"]
+            - name: ${TARGET_IMAGE}
+              entrypoint: bash
+              args:
+                - -ec
+                - |
+                  test "\$(id -u)" -eq 1000
+                  swe-ai-bench --version
+                  rg --version >/dev/null && fd --version >/dev/null && jq --version >/dev/null && make --version >/dev/null && go version >/dev/null && uv --version >/dev/null && mise --version >/dev/null
+                  ${HARNESS_SMOKE}
+                  /usr/local/bin/entrypoint.sh env SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON='{"schema_version":"1","harness":"codex","mode":"api-key","env_vars":{"OPENAI_API_KEY":"smoke-dummy"},"files":[{"rel_path":".codex/auth.json","content_b64":"e30=","mode_octal":"0600"}]}' bash -ec 'test -f "\$HOME/.codex/auth.json" && test -z "\${SWE_AI_BENCH_CREDENTIAL_ENVELOPE_JSON:-}"'
+                  test ! -d /dev/shm/swe-ai-bench-creds
+          EOF
+            gcloud builds submit --project "$GCP_PROJECT_ID" --config "$CB_HARNESS" .
+            rm -f "$CB_HARNESS"
+
+            # Promote :latest strictly after container smoke checks succeed
+            if [ -z "$CUSTOM_IMAGE_TAG" ]; then
+              gcloud artifacts docker tags add \
+                "${TARGET_IMAGE}" \
+                "${GCP_ARTIFACT_REGISTRY}/harness-${H}:latest" \
+                --project "$GCP_PROJECT_ID" \
+                --quiet
+            fi
+
+            if [ "$H" = "claude" ]; then CLAUDE_CHANGED="true"; fi
+            if [ "$H" = "agy" ]; then AGY_CHANGED="true"; fi
+          done
+
+          echo "claude_changed=${CLAUDE_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "agy_changed=${AGY_CHANGED}" >> "$GITHUB_OUTPUT"
+          if [ -n "$RELEASE_TAG" ]; then
+            echo "release_promoted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_promoted=false" >> "$GITHUB_OUTPUT"
+          fi

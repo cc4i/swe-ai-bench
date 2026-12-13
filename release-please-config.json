@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "python",
+  "package-name": "swe-ai-bench",
+  "changelog-type": "github",
+  "include-v-in-tag": true,
+  "draft": true,
+  "bump-minor-pre-major": true,
+  "extra-files": [
+    "src/swe_ai_bench/__init__.py"
+  ],
+  "packages": {
+    ".": {
+      "package-name": "swe-ai-bench",
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        "src/swe_ai_bench/__init__.py"
+      ]
+    }
+  }
+}

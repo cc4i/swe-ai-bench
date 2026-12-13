@@ -1,0 +1,22 @@
+ARG BASE_IMAGE=swe-ai-bench-base:latest
+FROM ${BASE_IMAGE}
+
+ARG HARNESS_VERSION=latest
+ARG PACKAGE_VERSION=1.7.0
+
+USER root
+
+RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
+    && AGY_INSTALL_DIR=/usr/local/bin bash /tmp/agy-install.sh \
+    && rm -f /tmp/agy-install.sh \
+    && if [ ! -x /usr/local/bin/agy ] && command -v agy >/dev/null 2>&1; then \
+         ln -sf "$(command -v agy)" /usr/local/bin/agy; \
+       fi \
+    && chmod 0755 /usr/local/bin/agy
+
+LABEL org.opencontainers.image.version="${HARNESS_VERSION}" \
+      swe_ai_bench.harness="agy" \
+      swe_ai_bench.harness_version="${HARNESS_VERSION}" \
+      swe_ai_bench.package_version="${PACKAGE_VERSION}"
+
+USER bench
