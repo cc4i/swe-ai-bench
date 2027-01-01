@@ -64,7 +64,7 @@ jobs:
 
       - name: Setup gcloud CLI
         if: steps.check-gcp.outputs.gcp_configured == 'true'
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ secrets.GCP_PROJECT_ID }}
 
